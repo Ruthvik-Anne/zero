@@ -12,6 +12,7 @@ pub mod error;
 pub mod id;
 pub mod limits;
 pub mod log;
+pub mod mode_gate;
 pub mod net;
 pub mod paths;
 pub mod proto;
@@ -21,6 +22,7 @@ pub mod sim;
 pub mod telemetry;
 
 pub use error::{ErrorCode, Result, ZeroError};
+pub use mode_gate::ModeGate;
 
 /// Contents of `AGENTS.md`-style instruction files are untrusted input; this
 /// marker is used by loaders that cap and frame them (SES-05).

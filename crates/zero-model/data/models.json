@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "table_version": 1,
-  "checked_on": "2026-11-25",
+  "table_version": 2,
+  "checked_on": "2026-11-26",
   "sources": [
     {
       "id": "openai-gpt-6.2-sol-tracker",
@@ -67,6 +67,66 @@
       "id": "ollama-qwen3.5",
       "url": "https://ollama.com/library/qwen3.5",
       "checked_on": "2026-11-25"
+    },
+    {
+      "id": "opencode-free-big-pickle",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time (stealth model). Data terms: collected data may be used to improve the model. Free-tier daily request limits apply; OpenCode does not publish an exact cap on this page."
+    },
+    {
+      "id": "opencode-free-deepseek-v4.1-flash-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time. Data terms: provider follows a zero-retention policy and does not use data for model training. Free-tier daily request limits apply; OpenCode does not publish an exact cap on this page."
+    },
+    {
+      "id": "opencode-free-mimo-v2.6-flash-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time; OpenCode is collecting feedback. Confirm data terms with the provider. Free-tier daily request limits apply; the exact cap is not published on this page."
+    },
+    {
+      "id": "opencode-free-nemotron-3.5-lightning-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time (NVIDIA free endpoint trial). Do not submit personal or confidential data; use is logged for security purposes and to improve NVIDIA products. Free-tier daily request limits apply; the exact cap is not published on this page."
+    },
+    {
+      "id": "opencode-free-nemotron-3.5-super-vl-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time (NVIDIA free endpoint trial). Do not submit personal or confidential data; use is logged for security purposes and to improve NVIDIA products. Free-tier daily request limits apply; the exact cap is not published on this page."
+    },
+    {
+      "id": "opencode-free-beam-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time. Data terms: prompts are not used for training and are retained for 30 days for safety; not available in some regions. Free-tier daily request limits apply; the exact cap is not published on this page."
+    },
+    {
+      "id": "opencode-free-flint-40b-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time. Data terms: collected data may be used to improve the model and is retained for 30 days. Free-tier daily request limits apply; the exact cap is not published on this page."
+    },
+    {
+      "id": "opencode-free-hy4-flash-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time. Data terms: provider follows a zero-retention policy and does not use data for model training. Free-tier daily request limits apply; the exact cap is not published on this page."
+    },
+    {
+      "id": "opencode-free-iceman-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time (stealth model). Data terms: collected data is retained and used to improve the model. Free-tier daily request limits apply; the exact cap is not published on this page."
+    },
+    {
+      "id": "opencode-free-tidepool-alpha-free",
+      "url": "https://opencode.ai/docs/console/models#free-models",
+      "checked_on": "2026-11-26",
+      "notes": "Free for a limited time (stealth model). Data terms: collected data is retained and used to improve the model. Free-tier daily request limits apply; the exact cap is not published on this page."
     }
   ],
   "models": [
@@ -327,6 +387,366 @@
         }
       },
       "source_ref": 6
+    },
+    {
+      "provider": "opencode",
+      "family": "big-pickle",
+      "model": "big-pickle",
+      "version": "1",
+      "context_tokens": 200000,
+      "output_tokens": 200000,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "big-pickle",
+        "grades": {
+          "coding": 5,
+          "reasoning": 5,
+          "instruction_following": 4,
+          "tool_use": 4,
+          "vision": 3,
+          "long_context": 4,
+          "latency": 3
+        }
+      },
+      "source_ref": 13
+    },
+    {
+      "provider": "opencode",
+      "family": "deepseek",
+      "model": "deepseek-v4.1-flash-free",
+      "version": "4.1",
+      "context_tokens": 200000,
+      "output_tokens": 200000,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "deepseek-v4.1-flash-free",
+        "grades": {
+          "coding": 4,
+          "reasoning": 4,
+          "instruction_following": 4,
+          "tool_use": 4,
+          "vision": 0,
+          "long_context": 4,
+          "latency": 4
+        }
+      },
+      "source_ref": 14
+    },
+    {
+      "provider": "opencode",
+      "family": "mimo",
+      "model": "mimo-v2.6-flash-free",
+      "version": "2.6",
+      "context_tokens": 200000,
+      "output_tokens": 200000,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "mimo-v2.6-flash-free",
+        "grades": {
+          "coding": 4,
+          "reasoning": 4,
+          "instruction_following": 4,
+          "tool_use": 4,
+          "vision": 3,
+          "long_context": 4,
+          "latency": 4
+        }
+      },
+      "source_ref": 15
+    },
+    {
+      "provider": "opencode",
+      "family": "nemotron",
+      "model": "nemotron-3.5-lightning-free",
+      "version": "3.5",
+      "context_tokens": 262144,
+      "output_tokens": 262144,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "nemotron-3.5-lightning-free",
+        "grades": {
+          "coding": 3,
+          "reasoning": 3,
+          "instruction_following": 3,
+          "tool_use": 3,
+          "vision": 0,
+          "long_context": 4,
+          "latency": 5
+        }
+      },
+      "source_ref": 16
+    },
+    {
+      "provider": "opencode",
+      "family": "nemotron",
+      "model": "nemotron-3.5-super-vl-free",
+      "version": "3.5",
+      "context_tokens": 1000000,
+      "output_tokens": 1000000,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "nemotron-3.5-super-vl-free",
+        "grades": {
+          "coding": 3,
+          "reasoning": 3,
+          "instruction_following": 3,
+          "tool_use": 3,
+          "vision": 5,
+          "long_context": 5,
+          "latency": 4
+        }
+      },
+      "source_ref": 17
+    },
+    {
+      "provider": "opencode",
+      "family": "beam",
+      "model": "beam-free",
+      "version": "1",
+      "context_tokens": 1000000,
+      "output_tokens": 1000000,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "beam-free",
+        "grades": {
+          "coding": 4,
+          "reasoning": 4,
+          "instruction_following": 4,
+          "tool_use": 4,
+          "vision": 0,
+          "long_context": 5,
+          "latency": 4
+        }
+      },
+      "source_ref": 18
+    },
+    {
+      "provider": "opencode",
+      "family": "flint",
+      "model": "flint-40b-free",
+      "version": "40b",
+      "context_tokens": 262144,
+      "output_tokens": 262144,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "flint-40b-free",
+        "grades": {
+          "coding": 3,
+          "reasoning": 3,
+          "instruction_following": 3,
+          "tool_use": 3,
+          "vision": 0,
+          "long_context": 4,
+          "latency": 4
+        }
+      },
+      "source_ref": 19
+    },
+    {
+      "provider": "opencode",
+      "family": "hy4",
+      "model": "hy4-flash-free",
+      "version": "1",
+      "context_tokens": 1000000,
+      "output_tokens": 1000000,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "hy4-flash-free",
+        "grades": {
+          "coding": 3,
+          "reasoning": 3,
+          "instruction_following": 3,
+          "tool_use": 3,
+          "vision": 0,
+          "long_context": 5,
+          "latency": 5
+        }
+      },
+      "source_ref": 20
+    },
+    {
+      "provider": "opencode",
+      "family": "iceman",
+      "model": "iceman-free",
+      "version": "1",
+      "context_tokens": 262144,
+      "output_tokens": 262144,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "iceman-free",
+        "grades": {
+          "coding": 3,
+          "reasoning": 3,
+          "instruction_following": 3,
+          "tool_use": 3,
+          "vision": 2,
+          "long_context": 4,
+          "latency": 4
+        }
+      },
+      "source_ref": 21
+    },
+    {
+      "provider": "opencode",
+      "family": "tidepool",
+      "model": "tidepool-alpha-free",
+      "version": "1",
+      "context_tokens": 1000000,
+      "output_tokens": 1000000,
+      "cost": {
+        "input_micros_per_mtok": 0,
+        "output_micros_per_mtok": 0,
+        "cache_read_micros_per_mtok": 0
+      },
+      "rate": {
+        "rpm": null,
+        "tpm": null
+      },
+      "availability": {
+        "ga": true,
+        "preview": false,
+        "deprecated": false,
+        "local_only": false
+      },
+      "grades": {
+        "model": "tidepool-alpha-free",
+        "grades": {
+          "coding": 4,
+          "reasoning": 4,
+          "instruction_following": 4,
+          "tool_use": 4,
+          "vision": 3,
+          "long_context": 5,
+          "latency": 4
+        }
+      },
+      "source_ref": 22
     }
   ]
 }

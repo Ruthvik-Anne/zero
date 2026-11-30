@@ -115,24 +115,35 @@
 //! opened, and [`trip_matrix::assert_all_four`] is the typed four-fixture gate.
 //!
 //! [`transport`] is the T-MESH-07 slice: the datagram carrier seam, a
-//! fragment/ack/reassembly layer for one session stream, and an in-memory
-//! lossy/reordering harness (MESH-01, MESH-04, MESH-05). [`transport::move_stream`]
-//! proves a representative session JSONL stream crosses a bad datagram path
-//! byte-identically. No socket is opened; a WireGuard-style userspace overlay
-//! supplies [`transport::DatagramIo`], and
-//! `docs/decisions/0002-mesh-transport.md` records the decision.
+//! fragment/ack/reassembly layer for one session stream, a multiplexed adaptive
+//! sender/reassembler per stream id, and an in-memory lossy/reordering harness
+//! (MESH-01, MESH-04, MESH-05). [`transport::move_stream`] proves a
+//! representative session JSONL stream crosses a bad datagram path
+//! byte-identically; [`transport::move_streams`] does the same for a session
+//! journal and a control channel concurrently. No socket is opened in
+//! `transport`; the real loopback UDP carrier is [`mesh_endpoint`].
+//!
+//! [`mesh_endpoint`] is the T-MESH-07 follow-up: a `UdpSocket` carrier
+//! ([`mesh_endpoint::UdpCarrier`]), the ZMST handshake with a single-use join
+//! token and owner approval, and JSON RPC over stream ids for the Android client
+//! (`sessions.list`, `transcript`, `prompt`, `steer`, `queue`, `cancel`,
+//! `approval.respond`, `secret.submit`, `share`). It is loopback-first, plaintext
+//! until mesh crypto exists, and `zero-meshd` serves a model-free file handler.
 //!
 //! Membership state is local and serialisable. There is no socket transport
-//! here; signed replication is a pure function over snapshots. The mDNS socket
-//! transport, the UDP/TCP traversal carriers, and the real overlay carrier
-//! remain later tasks; [`transport`] is the in-process prototype they will feed,
-//! and portability supplies the target-side values they will carry.
+//! for membership; signed replication is a pure function over snapshots. The
+//! mDNS socket transport, the UDP/TCP traversal carriers, and the real
+//! WireGuard-style overlay carrier remain later tasks; [`transport`] is the
+//! in-process prototype they will feed, [`mesh_endpoint`] is the loopback UDP
+//! proof for Android, and portability supplies the target-side values they will
+//! carry.
 
 pub mod bundle;
 pub mod discovery;
 pub mod fence;
 pub mod identity;
 pub mod join_ux;
+pub mod mesh_endpoint;
 pub mod partition;
 pub mod portability;
 pub mod presence;
@@ -178,6 +189,13 @@ pub use identity::{
 pub use join_ux::{
     approve_pending, join_with_payload, join_with_short_code, one_action_offer, JoinOffer,
     JoinTimeline, DEFAULT_OFFER_TTL_MS, JOIN_TARGET_MS,
+};
+pub use mesh_endpoint::{
+    FileMeshHandler, MeshClient, MeshClientConfig, MeshControl, MeshError, MeshHandler, MeshOffer,
+    MeshPeer, MeshServer, MeshServerConfig, RpcError, RpcRequest, RpcResponse, UdpCarrier,
+    DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_MAX_PEERS, DEFAULT_RETRY_MS, DEFAULT_RPC_TIMEOUT_MS,
+    MAX_CONTROL_BYTES, MAX_DATAGRAM_BYTES, MAX_PEERS, MAX_PROMPT_BYTES, MAX_RPC_BYTES,
+    MAX_SESSIONS, MAX_SHARE_BYTES, MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_LINES, MESH_PROTOCOL,
 };
 pub use presence::{
     relay_candidates, should_relay, should_sync, CostPolicy, Decision, LinkKind, PowerState,
@@ -230,11 +248,13 @@ pub use transfer::{
     TRANSFER_KEY_DOMAIN, TRANSFER_SCHEMA_VERSION, X25519_KEY_BYTES,
 };
 pub use transport::{
-    move_stream, DatagramIo, PeerId, Reassembler, SessionStream, SimulatedNet, StreamConfig,
-    StreamError, TransferStats, DEFAULT_BUFFERED, DEFAULT_FRAGMENTS, DEFAULT_FRAGMENT_BYTES,
-    DEFAULT_RETRANSMITS, DEFAULT_ROUNDS, DEFAULT_STREAM_BYTES, DEFAULT_WINDOW, FRAME_MAGIC,
-    HASH_BYTES, MAX_BUFFERED, MAX_FRAGMENTS, MAX_FRAGMENT_BYTES, MAX_PEER_BYTES,
-    MAX_RETRANSMITS, MAX_ROUNDS, MAX_STREAM_BYTES, MAX_WINDOW, PROTOCOL_VERSION,
+    decode_frame, encode_ack, encode_close, encode_control, encode_data, encode_keepalive,
+    move_stream, move_streams, AdaptiveSender, DatagramIo, Frame, MuxReport, MuxSource, PeerId,
+    Reassembler, SessionStream, SimulatedNet, StreamConfig, StreamError, StreamMux, TransferStats,
+    DEFAULT_BUFFERED, DEFAULT_FRAGMENTS, DEFAULT_FRAGMENT_BYTES, DEFAULT_RETRANSMITS, DEFAULT_ROUNDS,
+    DEFAULT_STREAM_BYTES, DEFAULT_WINDOW, FRAME_MAGIC, HASH_BYTES, MAX_BUFFERED, MAX_FRAGMENTS,
+    MAX_FRAGMENT_BYTES, MAX_PEER_BYTES, MAX_RETRANSMITS, MAX_ROUNDS, MAX_STREAM_BYTES, MAX_WINDOW,
+    PROTOCOL_VERSION,
 };
 pub use traversal::{
     attempt, plan, Connected, Endpoint as TraversalEndpoint, Failure, HolePuncher, NatKind, Path,

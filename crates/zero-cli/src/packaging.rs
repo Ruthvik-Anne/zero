@@ -1,9 +1,11 @@
-//! Release packaging (T-INST-01): per-platform artifact names, an SBOM derived
-//! from `Cargo.lock`, and a release manifest signed with Ed25519.
+//! Release packaging (T-INST-01, T-PUB-08): per-platform artifact names, an
+//! SBOM derived from `Cargo.lock`, a release manifest signed with Ed25519, and
+//! the fail-closed release-set assembly used by the release flow.
 //!
 //! Requirements: INST-01 (stable and beta channels), INST-02 (a manifest signed
 //! with an Ed25519 key embedded in the installer), and INST-11 (per-platform
-//! artifacts and an SBOM with each release).
+//! artifacts and an SBOM with each release). PUB-05 adds the fail-closed rule:
+//! no configured release key means no release set, never a fallback.
 //!
 //! Everything here is local and offline. There is no network surface: the
 //! module only hashes, signs, verifies, and reads or writes one JSON file.
@@ -60,14 +62,17 @@ const SIGNATURE_BYTES: usize = 64;
 const MIN_GIT_SHA_BYTES: usize = 7;
 const MAX_GIT_SHA_BYTES: usize = 64;
 
-/// PLACEHOLDER Ed25519 public key, base64 (`STANDARD`, padded).
+/// Environment variable that carries the release Ed25519 public key, base64
+/// (`STANDARD`, padded, 32 bytes).
 ///
-/// This is a test key, not a release key. Release tooling replaces this
-/// constant with the public half of the offline signing key; the matching
-/// private half is never in this repository. The `cfg(test)` helper
-/// `embedded_test_signing_key` derives the private half of this placeholder so
-/// the embedded-key path is exercised end to end.
-pub const EMBEDDED_KEY_B64: &str = "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=";
+/// Release builds set it at compile time, so `option_env!` embeds the public
+/// half of the offline signing key in the installer (INST-02). A local or CI
+/// verification may instead set it at runtime. There is no built-in key and no
+/// fallback: when neither source supplies one, [`verify_embedded`] returns
+/// [`PackagingErrorKind::Unavailable`] and [`assert_release_key_configured`]
+/// fails. A placeholder or test key must be passed explicitly to
+/// [`verify_signed`], never through this path.
+pub const RELEASE_PUBKEY_ENV: &str = "ZERO_RELEASE_PUBKEY_B64";
 
 /// Why a packaging value was refused. Kinds are stable strings for logs and
 /// tests; they are local to packaging and are not part of the `zero-types`
@@ -82,6 +87,8 @@ pub enum PackagingErrorKind {
     LimitExceeded,
     Io,
     Json,
+    /// No release public key is configured, so no signature can be trusted.
+    Unavailable,
 }
 
 impl PackagingErrorKind {
@@ -96,6 +103,7 @@ impl PackagingErrorKind {
             Self::LimitExceeded => "limit_exceeded",
             Self::Io => "io",
             Self::Json => "json",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -485,31 +493,201 @@ pub fn verify_signed(signed: &SignedRelease, public_key: &VerifyingKey) -> Resul
         })
 }
 
-/// Decode the embedded public key. The error never contains key bytes.
-pub fn embedded_public_key() -> Result<VerifyingKey> {
-    let bytes = B64.decode(EMBEDDED_KEY_B64).map_err(|_| {
+/// The release public key, base64, from the build (`option_env!`) or the
+/// process environment. The compile-time value wins, so a release build cannot
+/// be redirected by an environment variable at run time.
+fn release_key_b64() -> Option<String> {
+    if let Some(key) = option_env!("ZERO_RELEASE_PUBKEY_B64") {
+        let key = key.trim();
+        if !key.is_empty() {
+            return Some(key.to_owned());
+        }
+    }
+    match std::env::var(RELEASE_PUBKEY_ENV) {
+        Ok(value) => {
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        }
+        Err(_) => None,
+    }
+}
+
+fn unavailable_key_error() -> PackagingError {
+    PackagingError::new(
+        PackagingErrorKind::Unavailable,
+        format!(
+            "no release public key is configured; set {RELEASE_PUBKEY_ENV} to the base64 \
+             Ed25519 public key before building or releasing (a runtime value is accepted for \
+             local verification)"
+        ),
+    )
+}
+
+fn decode_public_key(encoded: &str) -> Result<VerifyingKey> {
+    let bytes = B64.decode(encoded).map_err(|_| {
         PackagingError::new(
             PackagingErrorKind::InvalidManifest,
-            "the embedded release key is not valid base64",
+            format!("the release key in {RELEASE_PUBKEY_ENV} is not valid base64"),
         )
     })?;
     let bytes: [u8; PUBLIC_KEY_BYTES] = bytes.try_into().map_err(|_| {
         PackagingError::new(
             PackagingErrorKind::InvalidManifest,
-            format!("the embedded release key must decode to {PUBLIC_KEY_BYTES} bytes"),
+            format!(
+                "the release key in {RELEASE_PUBKEY_ENV} must decode to {PUBLIC_KEY_BYTES} bytes"
+            ),
         )
     })?;
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Err(PackagingError::new(
+            PackagingErrorKind::Unavailable,
+            format!(
+                "the release key in {RELEASE_PUBKEY_ENV} is an all-zero placeholder; \
+                 generate a real Ed25519 key"
+            ),
+        ));
+    }
     VerifyingKey::from_bytes(&bytes).map_err(|_| {
         PackagingError::new(
             PackagingErrorKind::InvalidManifest,
-            "the embedded release key is not a valid Ed25519 public key",
+            format!("the release key in {RELEASE_PUBKEY_ENV} is not a valid Ed25519 public key"),
         )
     })
 }
 
-/// Verify a signed release with the key embedded in the installer (INST-02).
+/// The configured release public key. Errors never contain key bytes.
+///
+/// Reads `ZERO_RELEASE_PUBKEY_B64` at compile time (embedded by a release
+/// build) and, when the build had none, at run time. With neither present the
+/// error is [`PackagingErrorKind::Unavailable`]; there is no built-in fallback.
+pub fn embedded_public_key() -> Result<VerifyingKey> {
+    let Some(encoded) = release_key_b64() else {
+        return Err(unavailable_key_error());
+    };
+    decode_public_key(&encoded)
+}
+
+/// Verify a signed release with the release key configured for this build
+/// (INST-02).
+///
+/// Fails closed: no configured key means [`PackagingErrorKind::Unavailable`],
+/// never a test or placeholder key. Use [`verify_signed`] to verify against an
+/// explicit key, such as a fixture in a test.
 pub fn verify_embedded(signed: &SignedRelease) -> Result<()> {
     verify_signed(signed, &embedded_public_key()?)
+}
+
+/// Release check for CI and packaging: fail unless a real release public key is
+/// configured and parses.
+///
+/// Run it before building release artifacts, for example as a step that exits
+/// non-zero when this returns an error. It is the guard that stops a release
+/// from shipping with no embedded key or with the all-zero placeholder.
+pub fn assert_release_key_configured() -> Result<()> {
+    embedded_public_key().map(|_| ())
+}
+
+/// Inputs for [`assemble_release_set`]: one CLI release artifact plus the
+/// context the manifest needs (T-PUB-08, PUB-05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseSetRequest<'a> {
+    /// One of [`SUPPORTED_TARGETS`].
+    pub target: &'a str,
+    /// The release version, validated by [`ReleaseManifest::validate`].
+    pub version: &'a str,
+    /// The commit the executable was built from, 7 to 64 lowercase hex
+    /// characters.
+    pub git_sha: &'a str,
+    /// `stable` or `beta` (INST-01).
+    pub channel: &'a str,
+    /// Creation time in Unix milliseconds; zero is refused.
+    pub now_ms: u64,
+    /// The built `zero` executable.
+    pub exe_path: &'a Path,
+    /// The release checkout's `Cargo.lock` text. The SBOM is derived from it
+    /// with [`sbom_from_cargo_lock`].
+    pub lock_text: &'a str,
+}
+
+/// One assembled CLI release artifact, the output of
+/// [`assemble_release_set`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliReleaseSet {
+    /// Lowercase hex SHA-256 of the executable bytes.
+    pub exe_sha256: String,
+    /// Executable size in bytes.
+    pub exe_bytes: u64,
+    /// The archive name from [`artifact_name`]; the executable is published
+    /// under this name (INST-11).
+    pub archive_name: String,
+    /// The signed manifest covering the artifact and the SBOM.
+    pub signed: SignedRelease,
+}
+
+/// Assemble one CLI release artifact and sign its manifest (T-PUB-08).
+///
+/// The executable is hashed, the SBOM is derived from `Cargo.lock`, the
+/// manifest names the artifact and the SBOM, and the manifest is signed with
+/// `signer`. The result must verify against the release key configured for
+/// this build through the fail-closed [`verify_embedded`] path (INST-02):
+///
+/// - with no configured key, the function refuses before any work with
+///   [`PackagingErrorKind::Unavailable`];
+/// - a signer that is not the holder of the configured release key fails with
+///   [`PackagingErrorKind::InvalidSignature`].
+///
+/// The artifact entry records the executable's digest and size. The release
+/// owner archives that exact executable under `archive_name`; see
+/// `docs/packaging.md` for the split between this function and the offline
+/// signer.
+pub fn assemble_release_set(
+    request: &ReleaseSetRequest<'_>,
+    signer: &SigningKey,
+) -> Result<CliReleaseSet> {
+    // Fail closed first (INST-02): without a configured release public key
+    // nothing this function produces can be trusted, so refuse before any
+    // hashing or file reads.
+    embedded_public_key()?;
+
+    let exe_bytes = std::fs::read(request.exe_path)?;
+    if exe_bytes.is_empty() {
+        return Err(PackagingError::new(
+            PackagingErrorKind::InvalidArtifact,
+            "the built executable is empty; a release artifact must not be",
+        ));
+    }
+    let exe_sha256 = sha256_hex(&exe_bytes);
+    let exe_len = exe_bytes.len() as u64;
+
+    let archive_name = artifact_name(request.target, request.version)?;
+    let artifact = Artifact {
+        target: request.target.to_string(),
+        name: archive_name.clone(),
+        sha256: exe_sha256.clone(),
+        bytes: exe_len,
+    };
+    let sbom = sbom_from_cargo_lock(request.lock_text, request.version);
+    let manifest = ReleaseManifest::new(
+        request.version,
+        request.git_sha,
+        request.now_ms,
+        request.channel,
+        vec![artifact],
+        sbom,
+    )?;
+    let signed = sign_manifest(&manifest, signer)?;
+
+    // The configured release key must accept what was just signed. This is
+    // what stops any key other than the release key from producing a
+    // shippable set, and it is the same path the installer uses.
+    verify_embedded(&signed)?;
+
+    Ok(CliReleaseSet {
+        exe_sha256,
+        exe_bytes: exe_len,
+        archive_name,
+        signed,
+    })
 }
 
 /// The archive file name for a target and release version.
@@ -917,12 +1095,12 @@ fn push_bytes(out: &mut Vec<u8>, value: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    /// Test-only seed for the placeholder embedded key. This is not a release
-    /// key: release tooling replaces `EMBEDDED_KEY_B64` and keeps the real
-    /// private half in the release signer. The production code above never
-    /// derives a private key.
-    const EMBEDDED_TEST_SEED: [u8; 32] = [0x42; 32];
+    /// Test-only seed. It is not a release key and is never reachable through
+    /// [`verify_embedded`]: the production code above has no built-in key. A
+    /// test that wants this key must pass it to [`verify_signed`] explicitly.
+    const TEST_SEED: [u8; 32] = [0x42; 32];
 
     const LOCK: &str = r#"
 version = 4
@@ -956,8 +1134,53 @@ name = "zero-types"
 version = "0.1.0"
 "#;
 
-    fn embedded_test_signing_key() -> SigningKey {
-        SigningKey::from_bytes(&EMBEDDED_TEST_SEED)
+    fn test_signing_key() -> SigningKey {
+        SigningKey::from_bytes(&TEST_SEED)
+    }
+
+    /// Serializes every test that reads or mutates `ZERO_RELEASE_PUBKEY_B64`.
+    /// Cargo runs tests on parallel threads inside one process, and the
+    /// embedded-key tests branch on whether a key is configured, so a test
+    /// that sets or clears the variable must not race them.
+    static RELEASE_KEY_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Run `body` with `ZERO_RELEASE_PUBKEY_B64` forced to `encoded` (absent
+    /// when `encoded` is `None`), restoring the previous value afterwards.
+    /// The compile-time `option_env!` value, when one was baked in, still wins
+    /// for `release_key_b64`, which is exactly what the branch tests below
+    /// assert.
+    fn with_release_key<T>(encoded: Option<&str>, body: impl FnOnce() -> T) -> T {
+        let previous = std::env::var(RELEASE_PUBKEY_ENV).ok();
+        match encoded {
+            Some(value) => std::env::set_var(RELEASE_PUBKEY_ENV, value),
+            None => std::env::remove_var(RELEASE_PUBKEY_ENV),
+        }
+        let result = body();
+        match previous {
+            Some(value) => std::env::set_var(RELEASE_PUBKEY_ENV, value),
+            None => std::env::remove_var(RELEASE_PUBKEY_ENV),
+        }
+        result
+    }
+
+    /// A built executable fixture: real bytes on disk, non-empty.
+    fn release_exe(directory: &Path) -> PathBuf {
+        let path = directory.join("zero.exe");
+        std::fs::write(&path, b"zero release executable bytes").unwrap();
+        path
+    }
+
+    /// A valid release-set request for `path`.
+    fn release_request<'a>(exe_path: &'a Path, lock_text: &'a str) -> ReleaseSetRequest<'a> {
+        ReleaseSetRequest {
+            target: "x86_64-pc-windows-msvc",
+            version: "0.1.0",
+            git_sha: "0123456789abcdef0123456789abcdef01234567",
+            channel: "stable",
+            now_ms: 1_764_000_000_000,
+            exe_path,
+            lock_text,
+        }
     }
 
     fn artifact(target: &str, version: &str, byte: u8) -> Artifact {
@@ -999,59 +1222,209 @@ version = "0.1.0"
         assert_eq!(reversed.canonical_bytes(), bytes);
         assert_eq!(reversed.manifest_hash(), manifest.manifest_hash());
 
-        let key = embedded_test_signing_key();
+        let key = test_signing_key();
         let signed = sign_manifest(&manifest, &key).expect("sign");
         verify_signed(&signed, &key.verifying_key()).expect("verify");
         assert_eq!(signed.manifest, manifest.normalized());
     }
 
     #[test]
-    fn embedded_key_verifies_a_signed_manifest() {
-        let key = embedded_test_signing_key();
-        assert_eq!(
-            B64.encode(key.verifying_key().to_bytes()),
-            EMBEDDED_KEY_B64,
-            "the test helper must match the placeholder embedded key"
-        );
+    fn verify_embedded_fails_closed_without_a_configured_key() {
+        let _guard = RELEASE_KEY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let key = test_signing_key();
         let signed = sign_manifest(&manifest(), &key).expect("sign");
-        verify_embedded(&signed).expect("the embedded key verifies the manifest");
-        assert_eq!(embedded_public_key().unwrap(), key.verifying_key());
+
+        if release_key_b64().is_none() {
+            let error = verify_embedded(&signed).expect_err("no key means no trust");
+            assert_eq!(error.kind(), PackagingErrorKind::Unavailable);
+            assert!(
+                error.message().contains(RELEASE_PUBKEY_ENV),
+                "the error must tell the operator which variable to set: {error}"
+            );
+
+            let error = embedded_public_key().expect_err("no key is configured");
+            assert_eq!(error.kind(), PackagingErrorKind::Unavailable);
+            assert_eq!(
+                assert_release_key_configured()
+                    .expect_err("the release guard must fail without a key")
+                    .kind(),
+                PackagingErrorKind::Unavailable
+            );
+        } else {
+            // A key is configured in this environment (for example a release
+            // CI build). The guard must accept it, but a signature made with a
+            // different key must still fail.
+            assert_release_key_configured().expect("the configured release key parses");
+            let error = verify_embedded(&signed).expect_err("a test key is not the release key");
+            assert_eq!(error.kind(), PackagingErrorKind::InvalidSignature);
+        }
+    }
+
+    #[test]
+    fn a_test_key_is_only_usable_through_verify_signed() {
+        let _guard = RELEASE_KEY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let key = test_signing_key();
+        let signed = sign_manifest(&manifest(), &key).expect("sign");
+        verify_signed(&signed, &key.verifying_key()).expect("explicit verification works");
+
+        if release_key_b64().is_none() {
+            assert_eq!(
+                verify_embedded(&signed).unwrap_err().kind(),
+                PackagingErrorKind::Unavailable,
+                "the built-in path must not accept a test key"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_manifest_round_trips_with_a_generated_key() {
+        let key = test_signing_key();
+        let signed = sign_manifest(&manifest(), &key).expect("sign");
+        verify_signed(&signed, &key.verifying_key()).expect("verify");
+
+        let bytes = signed.to_json().expect("serialize");
+        let loaded = SignedRelease::from_json(&bytes).expect("parse");
+        verify_signed(&loaded, &key.verifying_key()).expect("verify after round trip");
+        assert_eq!(loaded, signed.normalized());
     }
 
     #[test]
     fn a_tampered_manifest_and_a_tampered_signature_fail() {
-        let key = embedded_test_signing_key();
+        let key = test_signing_key();
+        let verifying = key.verifying_key();
         let signed = sign_manifest(&manifest(), &key).expect("sign");
 
         let mut tampered = signed.clone();
         tampered.manifest.artifacts[0].sha256 = "aa".repeat(32);
         assert!(
-            verify_embedded(&tampered).is_err(),
+            verify_signed(&tampered, &verifying).is_err(),
             "a changed digest must fail"
         );
 
         let mut bad_signature = signed.clone();
         bad_signature.signature_b64 = B64.encode([0u8; SIGNATURE_BYTES]);
         assert!(
-            verify_embedded(&bad_signature).is_err(),
+            verify_signed(&bad_signature, &verifying).is_err(),
             "a zero signature must fail"
         );
 
         let mut truncated = signed;
         truncated.signature_b64 = B64.encode([0u8; 32]);
         assert!(
-            verify_embedded(&truncated).is_err(),
+            verify_signed(&truncated, &verifying).is_err(),
             "a short signature must fail"
         );
     }
 
     #[test]
     fn a_wrong_key_fails() {
-        let signed = sign_manifest(&manifest(), &embedded_test_signing_key()).expect("sign");
+        let signed = sign_manifest(&manifest(), &test_signing_key()).expect("sign");
         let wrong = SigningKey::from_bytes(&[0x24; 32]);
         let error = verify_signed(&signed, &wrong.verifying_key()).unwrap_err();
         assert_eq!(error.kind(), PackagingErrorKind::InvalidSignature);
-        assert!(!error.message().contains(EMBEDDED_KEY_B64));
+        assert!(!error
+            .message()
+            .contains("IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI="));
+    }
+
+    #[test]
+    fn assemble_release_set_refuses_without_a_release_key() {
+        let _guard = RELEASE_KEY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let directory = tempfile::tempdir().expect("tempdir");
+        let exe = release_exe(directory.path());
+        let request = release_request(&exe, LOCK);
+
+        with_release_key(None, || {
+            if release_key_b64().is_none() {
+                // The Done criterion for the fail-closed rule (PUB-05): no
+                // configured key, no release set — even though a signing key
+                // was supplied.
+                let error = assemble_release_set(&request, &test_signing_key())
+                    .expect_err("no key means no release set");
+                assert_eq!(error.kind(), PackagingErrorKind::Unavailable);
+                assert!(
+                    error.message().contains(RELEASE_PUBKEY_ENV),
+                    "the error must name the variable to set: {error}"
+                );
+            } else {
+                // A compile-time key was baked into this test build. The set
+                // still fails closed: a signer that is not the holder of the
+                // release key cannot produce a verifiable release set.
+                let error = assemble_release_set(&request, &test_signing_key())
+                    .expect_err("a test key is not the release key");
+                assert_eq!(error.kind(), PackagingErrorKind::InvalidSignature);
+            }
+        });
+    }
+
+    #[test]
+    fn assemble_release_set_signs_and_verifies_with_the_configured_key() {
+        let _guard = RELEASE_KEY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let key = test_signing_key();
+        let encoded = B64.encode(key.verifying_key().to_bytes());
+        let directory = tempfile::tempdir().expect("tempdir");
+        let exe = release_exe(directory.path());
+        let exe_bytes = std::fs::read(&exe).unwrap();
+        let request = release_request(&exe, LOCK);
+
+        with_release_key(Some(&encoded), || {
+            let set = assemble_release_set(&request, &key).expect("assemble");
+            assert_eq!(set.exe_sha256, sha256_hex(&exe_bytes));
+            assert_eq!(set.exe_bytes, exe_bytes.len() as u64);
+            assert_eq!(
+                set.archive_name, "zero-0.1.0-x86_64-pc-windows-msvc.zip",
+                "the artifact name must be the helper name (INST-11)"
+            );
+
+            // The fail-closed embedded path accepts the set, the artifact
+            // entry carries the executable digest, and the SBOM matches the
+            // lock it was generated from.
+            verify_embedded(&set.signed).expect("the configured release key accepts the set");
+            assert_release_key_configured().expect("the configured key parses");
+            let artifact = &set.signed.manifest.artifacts[0];
+            assert_eq!(artifact.sha256, set.exe_sha256);
+            assert_eq!(artifact.bytes, set.exe_bytes);
+            assert_eq!(artifact.name, set.archive_name);
+            verify_sbom(&set.signed.manifest, LOCK).expect("the SBOM matches the lock");
+
+            // Round trip through disk: the saved manifest still verifies.
+            let path = directory.path().join("zero-cli-signed-manifest.json");
+            save_signed(&path, &set.signed).expect("save");
+            let loaded = load_signed(&path).expect("load");
+            verify_embedded(&loaded).expect("verification after a disk round trip");
+        });
+    }
+
+    #[test]
+    fn a_tampered_release_set_digest_is_refused() {
+        let _guard = RELEASE_KEY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let key = test_signing_key();
+        let encoded = B64.encode(key.verifying_key().to_bytes());
+        let directory = tempfile::tempdir().expect("tempdir");
+        let exe = release_exe(directory.path());
+        let request = release_request(&exe, LOCK);
+
+        with_release_key(Some(&encoded), || {
+            let set = assemble_release_set(&request, &key).expect("assemble");
+
+            // A changed but well-formed digest breaks the signature.
+            let mut tampered = set.signed.clone();
+            tampered.manifest.artifacts[0].sha256 = "aa".repeat(32);
+            let error =
+                verify_embedded(&tampered).expect_err("a changed digest must not verify");
+            assert_eq!(error.kind(), PackagingErrorKind::InvalidSignature);
+            assert!(
+                verify_signed(&tampered, &key.verifying_key()).is_err(),
+                "the explicit path refuses it too"
+            );
+
+            // A malformed digest is refused by validation before the
+            // signature is even checked.
+            let mut malformed = set.signed;
+            malformed.manifest.artifacts[0].sha256 = "not-hex".to_string();
+            let error = verify_embedded(&malformed).expect_err("a bad digest must not verify");
+            assert_eq!(error.kind(), PackagingErrorKind::InvalidArtifact);
+        });
     }
 
     #[test]
@@ -1218,11 +1591,12 @@ version = "0.1.0"
     fn save_and_load_round_trip_and_json_is_strict() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory.path().join("release.json");
-        let signed = sign_manifest(&manifest(), &embedded_test_signing_key()).expect("sign");
+        let key = test_signing_key();
+        let signed = sign_manifest(&manifest(), &key).expect("sign");
         save_signed(&path, &signed).expect("save");
         let loaded = load_signed(&path).expect("load");
         assert_eq!(loaded, signed.normalized());
-        verify_embedded(&loaded).expect("embedded verification after load");
+        verify_signed(&loaded, &key.verifying_key()).expect("verification after load");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.ends_with('\n'));
         save_signed(&path, &loaded).expect("replace atomically");
@@ -1254,7 +1628,18 @@ version = "0.1.0"
         assert!(!production.contains("reqwest"));
         assert!(!production.contains("http://"));
         assert!(!production.contains("https://"));
-        assert!(source.contains("PLACEHOLDER Ed25519 public key"));
+        assert!(
+            production.contains("option_env!(\"ZERO_RELEASE_PUBKEY_B64\")"),
+            "the release key must be injected at build time"
+        );
+        assert!(
+            !production.contains("IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI="),
+            "the retired placeholder key must not exist in production code"
+        );
+        assert!(
+            !production.contains("embedded_test_signing_key"),
+            "no test key helper may exist in production code"
+        );
 
         let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut violations = Vec::new();

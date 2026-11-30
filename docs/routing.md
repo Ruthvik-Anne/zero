@@ -275,7 +275,7 @@ number someone remembered.
 | `schema_version` | Seed format version. Starts at 1; 0 is refused. |
 | `table_version` | Data version, bumped when the table changes. Starts at 1. |
 | `checked_on` | Date the whole table was checked, `YYYY-MM-DD`. |
-| `sources` | `Source { id, url, checked_on }` records. Every model points at one by index. |
+| `sources` | `Source { id, url, checked_on, notes? }` records. Every model points at one by index. `notes` is optional, at most 512 bytes, and carries data terms or a scope caveat; older seeds omit it. |
 | `models` | `ModelEntry` rows. |
 
 `ModelEntry` carries the registry facts:
@@ -312,6 +312,7 @@ loaded through the constructors. Rejections:
 |---|---|
 | `schema_version == 0`, `table_version == 0`, malformed `checked_on` | `zero.fnd.invalid_input` |
 | blank source id or URL, malformed source date | `zero.fnd.invalid_input` |
+| blank or control-character source `notes`; notes above 512 bytes | `zero.fnd.invalid_input` / `zero.fnd.limit_exceeded` |
 | duplicate source id | `zero.fnd.already_exists` |
 | blank model id/provider/family/version | `zero.fnd.invalid_input` |
 | zero context or output limit | `zero.fnd.invalid_input` |
@@ -349,12 +350,12 @@ The rules for editing the seed:
   hosted OpenAI rows cite dated trackers for context/output and the official
   pricing page is listed as a cross-check.
 
-### Seed contents (checked 2026-11-25)
+### Seed contents (checked 2026-11-26)
 
-Seven representative models: two OpenAI hosted models, two Anthropic models, one
-Google model, and two open-weight models served locally through Ollama. Prices
-are USD per million tokens; `—` means the field is `None` (unknown or not
-offered), not free.
+Seventeen representative models: two OpenAI hosted models, two Anthropic models,
+one Google model, ten OpenCode free routes, and two open-weight models served
+locally through Ollama. Prices are USD per million tokens; `—` means the field
+is `None` (unknown or not offered), not free.
 
 | Model | Provider | Context | Max output | Input | Output | Cache read | Cache write | Tier | Local |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -363,6 +364,16 @@ offered), not free.
 | `claude-opus-5-5` | anthropic | 1,000,000 | 128,000 | $4.00 | $20.00 | $0.20 | $5.00 | 3 | no |
 | `claude-sonnet-5-5` | anthropic | 1,000,000 | 128,000 | $2.00 | $10.00 | $0.10 | $2.50 | 2 | no |
 | `gemini-4-argon` | google | 1,048,576 | 1,048,576 | $2.00 | $10.00 | $0.10 | — | 2 | no |
+| `big-pickle` | opencode | 200,000 | 200,000 | 0 | 0 | 0 | — | 0 | no |
+| `deepseek-v4.1-flash-free` | opencode | 200,000 | 200,000 | 0 | 0 | 0 | — | 0 | no |
+| `mimo-v2.6-flash-free` | opencode | 200,000 | 200,000 | 0 | 0 | 0 | — | 0 | no |
+| `nemotron-3.5-lightning-free` | opencode | 262,144 | 262,144 | 0 | 0 | 0 | — | 0 | no |
+| `nemotron-3.5-super-vl-free` | opencode | 1,000,000 | 1,000,000 | 0 | 0 | 0 | — | 0 | no |
+| `beam-free` | opencode | 1,000,000 | 1,000,000 | 0 | 0 | 0 | — | 0 | no |
+| `flint-40b-free` | opencode | 262,144 | 262,144 | 0 | 0 | 0 | — | 0 | no |
+| `hy4-flash-free` | opencode | 1,000,000 | 1,000,000 | 0 | 0 | 0 | — | 0 | no |
+| `iceman-free` | opencode | 262,144 | 262,144 | 0 | 0 | 0 | — | 0 | no |
+| `tidepool-alpha-free` | opencode | 1,000,000 | 1,000,000 | 0 | 0 | 0 | — | 0 | no |
 | `gpt-oss:120b` | ollama | 131,072 | 131,072 | 0 | 0 | 0 | 0 | 0 | yes |
 | `qwen3.5:9b` | ollama | 262,144 | 262,144 | 0 | 0 | 0 | 0 | 0 | yes |
 
@@ -373,6 +384,16 @@ Facts that are deliberately bounded or marked unknown:
   segment is 65,536 output tokens unless long decode is used. Its $2/$10 price
   is promotional through 2026-11-30 and becomes $4/$20 on 2026-12-01, which is
   exactly the drift the freshness task exists for.
+- The ten OpenCode rows are the Console **free** routes checked on 2026-11-26.
+  Their zero input/output/cache-read prices are the documented free rate, so
+  the router assigns tier 0 and may use them as the cheapest eligible route.
+  OpenCode publishes a context ceiling but no per-request output cap for these
+  routes, so the context is recorded as the output upper bound rather than
+  inventing a smaller number. Rate limits are left `None`: the page documents
+  that free use is time-limited and subject to daily request limits, but it
+  does not publish exact rpm/tpm or a numeric daily cap, and a guess would be
+  worse than a gap. The per-model data terms are in the source `notes` field and
+  in the table below.
 - The two local rows have no vendor rate limit and no per-token price; their
   zero is a declared free route, not a missing value. `qwen3.5:9b` publishes a
   262,144-token native context and no separate output cap, so the context is
@@ -390,7 +411,7 @@ Facts that are deliberately bounded or marked unknown:
   limits); grades are revised by review, and the security/destructive floors
   make their consequences explicit.
 
-Sources (all checked 2026-11-25):
+Sources (checked 2026-11-25, except the OpenCode free rows, checked 2026-11-26):
 
 | Source id | URL |
 |---|---|
@@ -407,6 +428,71 @@ Sources (all checked 2026-11-25):
 | `google-pricing` | https://cloud.google.com/model-garden/pricing |
 | `ollama-gpt-oss-120b` | https://ollama.com/library/gpt-oss:120b |
 | `ollama-qwen3.5` | https://ollama.com/library/qwen3.5 |
+| `opencode-free-big-pickle` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-deepseek-v4.1-flash-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-mimo-v2.6-flash-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-nemotron-3.5-lightning-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-nemotron-3.5-super-vl-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-beam-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-flint-40b-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-hy4-flash-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-iceman-free` | https://opencode.ai/docs/console/models#free-models |
+| `opencode-free-tidepool-alpha-free` | https://opencode.ai/docs/console/models#free-models |
+
+### OpenCode free models
+
+The free list is the `opencode` provider's zero-price Console routes, read from
+[Console models](https://opencode.ai/docs/console/models#free-models) on
+**2026-11-26**. Free means no input, output, or cache-read price. OpenCode also
+publishes model ids, context ceilings, and per-model data terms there.
+
+| Model (wire id) | Context | Data terms at check date |
+|---|---:|---|
+| `big-pickle` | 200,000 | Stealth model; collected data may be used to improve the model. |
+| `deepseek-v4.1-flash-free` | 200,000 | Zero retention; no training on your data. |
+| `mimo-v2.6-flash-free` | 200,000 | Limited-time feedback route; confirm provider terms. |
+| `nemotron-3.5-lightning-free` | 262,144 | NVIDIA trial: do not submit personal or confidential data; use is logged. |
+| `nemotron-3.5-super-vl-free` | 1,000,000 | NVIDIA trial: do not submit personal or confidential data; use is logged. |
+| `beam-free` | 1,000,000 | No training; retained 30 days for safety; unavailable in some regions. |
+| `flint-40b-free` | 262,144 | Data may be used to improve the model; retained 30 days. |
+| `hy4-flash-free` | 1,000,000 | Zero retention; no training on your data. |
+| `iceman-free` | 262,144 | Stealth model; data retained and used to improve the model. |
+| `tidepool-alpha-free` | 1,000,000 | Stealth model; data retained and used to improve the model. |
+
+Caveats that apply to the whole free tier:
+
+- **Limited time.** Every row is a promotional free route; OpenCode can remove
+  or reprice it. The seed records the fact and the check date, and `freshness`
+  (MDL-15) is the gate before routing on a stale snapshot. `deepseek-v4-flash-free`
+  (the earlier promotion) is already deprecated and is not seeded.
+- **Daily request limits.** Free use carries provider-side daily request limits.
+  OpenCode does not publish an exact numeric cap on the page, so `rate` is
+  `None` rather than an invented `rpm`/`tpm`.
+- **Data terms differ.** Only DeepSeek V4.1 Flash Free and Hy4 flash Free state
+  zero retention and no training. The stealth models and Flint 40B Free may use
+  data to improve the model; the NVIDIA Nemotron routes are trials and forbid
+  personal or confidential data. Do not route secrets or confidential code to a
+  row whose note does not permit it. Verified live on 2026-11-26 against
+  `opencode serve` 2.4.1: the Console refuses free-model turns until the
+  organisation enables "Allow free endpoints that train on request data" in its
+  privacy settings, so the opt-in is the owner's explicit decision
+  (`docs/opencode-serve.md`).
+- **Not a local route.** The provider id is `opencode`, which
+  `router::is_local_provider` does not treat as local, so
+  `privacy_local_only` excludes every free route.
+- **`zero login` is wired; the live endpoint is not exercised in tests.** The
+  Console device flow (`zero login opencode`) requests a code, polls, and stores
+  the token set in the machine-bound encrypted store; every test uses a loopback
+  stub, so the production endpoint and real account labels are unverified (see
+  `docs/login.md`).
+- **Free models are reachable through `opencode serve` behind a Halcyon gate.**
+  `zero_model::OpencodeServeProvider` accepts only the zero-cost rows above and
+  checks `zero_types::ModeGate` before every request. The gate implementation is
+  `zero_halcyon::HalcyonGate`: a unique `.halcyon-mode` in a trusted workspace,
+  a pinned signature, the project binding, and the validity window must all pass.
+  `zero doctor --opencode-serve` is the operator-facing path (see
+  `docs/opencode-serve.md`). The remaining gap is the agent loop: a daemon turn
+  does not yet select this provider on its own.
 
 ### Tier rule
 
@@ -444,11 +530,11 @@ $env:CARGO_INCREMENTAL='0'; cargo test -p zero-model pool -j 1
 $env:CARGO_INCREMENTAL='0'; cargo clippy -p zero-model --all-targets -j 1 -- -D warnings
 ```
 
-`pool::tests` has 15 tests:
+`pool::tests` has 18 tests:
 
 | Test | Evidence |
 |---|---|
-| `the_default_seed_loads_validates_and_is_the_size_the_task_asks_for` | The checked-in seed parses, validates, has 6–10 models, and records the table date. |
+| `the_default_seed_loads_validates_and_is_the_size_the_task_asks_for` | The checked-in seed parses, validates, has at least 6 models (17 at this date), and records the table date. |
 | `every_model_has_a_source_with_a_url_and_check_date` | Every model's `source_ref` resolves to a non-blank URL and a valid date no later than the table date. |
 | `duplicate_model_ids_are_rejected` | A repeated id is `zero.fnd.already_exists`. |
 | `invalid_dates_zero_limits_and_negative_prices_are_rejected` | Month 13 and a non-ISO date fail; zero context/output fail; a negative input price fails to parse. |
@@ -463,6 +549,9 @@ $env:CARGO_INCREMENTAL='0'; cargo clippy -p zero-model --all-targets -j 1 -- -D 
 | `the_seed_json_is_parseable_from_the_checked_in_file` | `data/models.json` parses directly with `serde_json` and equals `seed_default()`. |
 | `load_path_reads_the_same_seed_and_enforces_the_size_bound` | A file load equals the embedded seed; an oversized file is `zero.fnd.limit_exceeded`; a missing file is `zero.fnd.io`. |
 | `grades_cover_every_capability_axis_and_stay_on_scale` | Every row declares all seven capability axes and no grade exceeds 5. |
+| `opencode_free_models_load_with_zero_cost_and_sourced_notes` | The ten `opencode` rows load, cost zero on input/output/cache-read, are tier 0, are servable and not local, and each cites an `opencode.ai` source dated 2026-11-26 with notes covering daily limits and data terms. |
+| `opencode_free_models_are_selectable_for_a_low_floor_class` | The free rows clear the `summarize` floor and a router over only those rows chooses an `opencode` tier-0 model. |
+| `source_notes_are_optional_and_bounded` | Blank notes are refused, notes are bounded at 512 bytes, and `None` is accepted for older seeds. |
 
 ### Pool edge cases
 

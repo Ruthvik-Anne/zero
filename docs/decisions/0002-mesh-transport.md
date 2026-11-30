@@ -49,43 +49,91 @@ a small reliable session-stream layer above it?
   approved-relay and ciphertext-envelope rules; the relay sees framing metadata
   and sizes, never the payload.
 
+## Hardening (2026-11-26)
+
+The spike's single fixed-window stream is now extended, without changing the
+carrier choice:
+
+- **Multiplexing.** `StreamMux` owns independent `AdaptiveSender` and
+  `Reassembler` state per stream id, bounded by `StreamConfig::max_streams`
+  (`MAX_STREAMS = 256`). A session journal and a control channel share one
+  carrier; loss on one does not block the other's contiguous prefix. Stream id 0
+  is reserved for carrier-wide control/keepalive frames.
+- **Corruption.** The hardened path decodes each datagram, drops a bad hash,
+  magic, version, length, or index, increments `dropped_corrupt`, and lets the
+  sender's retransmission repair it. `StreamError::Corrupt` remains for an
+  unrecoverable/config error (for example, a reassembled stream that differs
+  from its source). The original `move_stream` evidence path is retained as a
+  strict single-stream driver because its test asserts that a corrupt datagram
+  fails the stream; production code uses `StreamMux`/`move_streams`.
+- **Congestion and RTT.** The adaptive sender keeps an EWMA smoothed RTT and
+  RTT variance, derives an RTO clamped to `min_rto_ms..=max_rto_ms`, grows a
+  congestion window by one fragment per ack up to `max_cwnd`, halves it on a
+  timeout down to `MIN_CWND`, doubles the RTO on a timeout, and emits at most
+  `pacing_fragments` frames per tick. Time is injected as `now_ms`; no timer or
+  sleep is used.
+- **Replay and duplicates.** Each `Reassembler` has a bounded per-stream replay
+  window (`replay_window`, at most `MAX_REPLAY_WINDOW`). A duplicate inside the
+  window is acked again and suppressed; a fragment older than the window is
+  counted stale and refused instead of buffered.
+- **Keepalive, idle, close.** Kind `2` is a keepalive and kind `3` a graceful
+  close. The mux emits a keepalive on its interval, reports idleness from the
+  last inbound datagram, and a close frame retires local stream state.
+- **Telemetry.** `TransferStats` now carries `dropped_corrupt`, `duplicates`,
+  `rtt_ms`, `cwnd`, and per-stream `stream_bytes`, alongside the existing
+  `retransmits` and `reordered` counters.
+- **Real UDP endpoint.** `mesh_endpoint::UdpCarrier` implements `DatagramIo`
+  over `std::net::UdpSocket` (loopback by default, LAN opt-in), and
+  `MeshServer`/`MeshClient` run the ZMST handshake and JSON RPCs over it for
+  the Android client. Control is kind `4`; data streams carry one RPC request
+  and one response per stream id.
+
+The algorithm is deliberately simple and is **not** production congestion
+control. It has no SACK, no accurate pacing clock, no path MTU discovery, and
+no loss-based fast retransmit. A real overlay should still consider a proven
+QUIC-style transport if measured paths demand it.
+
 ## Prototypes
 
 | Prototype | Code | Evidence |
 |---|---|---|
-| Fragmentation, acks, retransmission, reassembly, and a byte-identical session JSONL transfer over a lossy/reordering/duplicating carrier | `zero-mesh::transport` (`SessionStream`, `Reassembler`, `move_stream`, `SimulatedNet`) | `$env:CARGO_INCREMENTAL='0'; cargo test -p zero-mesh -j 1 transport::` — 16 tests; the Done criterion is `a_session_jsonl_stream_moves_byte_identically` |
+| Fragmentation, acks, retransmission, reassembly, and a byte-identical session JSONL transfer over a lossy/reordering/duplicating carrier | `zero-mesh::transport` (`SessionStream`, `Reassembler`, `move_stream`, `SimulatedNet`) | `$env:CARGO_INCREMENTAL='0'; cargo test -p zero-mesh -j 1 transport::` — 26 tests; the original Done criterion is still `a_session_jsonl_stream_moves_byte_identically` |
+| Multiplexed streams with independent reassembly and adaptive congestion/RTT/pacing | `StreamMux`, `AdaptiveSender`, `move_streams`, `MuxSource` | `move_streams_moves_session_and_control_byte_identically`, `multiplexed_streams_progress_independently_under_loss`, `adaptive_cwnd_grows_on_ack_and_halves_on_timeout`, `pacing_limits_frames_per_tick` |
+| Corrupt fragments are dropped and retransmitted; stale/duplicate fragments are bounded | `StreamMux::on_datagram`, `Reassembler` | `a_corrupt_fragment_is_dropped_and_retransmitted`, `replay_window_rejects_stale_and_suppresses_duplicates`, `keepalive_idle_and_close_frames_are_emitted` |
 | Loss repairs by retransmission | `SessionStream::poll` / `on_ack` | `loss_is_repaired_by_retransmission` — the moved bytes are identical and `retransmits > 0` |
-| Reordering is buffered, duplicates are suppressed, corruption is rejected | `Reassembler` / `decode_frame` | `reordered_fragments_are_buffered_and_ordered`, `duplicate_fragments_are_suppressed`, `a_corrupt_datagram_fails_the_stream` |
-| Bounds and failure modes | `StreamConfig`, `Reassembler`, `move_stream` | `oversized_streams_fragments_and_configs_are_rejected`, `the_reassembly_buffer_is_bounded`, `the_send_window_is_bounded`, `a_stalled_stream_times_out` |
-| No socket in the module | `src/transport.rs` | `the_module_opens_no_socket_and_reads_no_clock` scans the source |
+| Reordering is buffered, duplicates are suppressed | `Reassembler` | `reordered_fragments_are_buffered_and_ordered`, `duplicate_fragments_are_suppressed` |
+| Bounds and failure modes | `StreamConfig`, `Reassembler`, `move_streams` | `oversized_streams_fragments_and_configs_are_rejected`, `the_reassembly_buffer_is_bounded`, `the_send_window_is_bounded`, `a_stalled_stream_times_out`, `stream_ids_are_bounded_and_control_is_reserved` |
+| Real loopback UDP handshake and RPC | `mesh_endpoint` (`UdpCarrier`, `MeshServer`, `MeshClient`, `FileMeshHandler`) | `$env:CARGO_INCREMENTAL='0'; cargo test -p zero-mesh -j 1 mesh_endpoint::` — 7 tests, including pending-approval, lossy RPC, corruption, idle eviction, and file-handler coverage |
+| No socket in the stream module | `src/transport.rs` | `the_module_opens_no_socket_and_reads_no_clock` scans the source; sockets live only in `src/mesh_endpoint.rs` |
 
-The prototype runs both endpoints in one call, so `move_stream` can prove
-byte-identical reassembly without a network. The same `SessionStream` and
-`Reassembler` are intended to run on the two hosts once the overlay carrier
-exists.
+The in-process prototype runs both endpoints in one call, so `move_streams`
+can prove byte-identical reassembly without a network. `mesh_endpoint` is the
+real loopback UDP path used by `zero-meshd`; it reuses the same ZMST framing and
+the adaptive mux but is still plaintext and unauthenticated beyond the join
+token/membership checks.
 
 ## Consequences
 
-- The mesh now owns retransmission and reassembly. The prototype is fixed-window
-  and has **no congestion control, pacing, or RTT estimation**; before production
-  it needs at least a byte budget in flight, backoff on repeated loss, and a
-  response to sustained loss on a metered or battery-powered link.
-- One session stream is ordered, so a lost fragment still blocks later bytes of
-  that stream until it is repaired (head-of-line blocking inside the stream).
-  The benefit is that independent streams can be multiplexed later without one
-  stream's loss blocking another; the prototype does not yet multiplex.
-- Corrupt datagrams fail the stream in the prototype instead of being dropped
-  and awaited again. A production receiver must verify, drop, count, and let
-  retransmission repair the frame; an unauthenticated datagram must never be
-  able to end a healthy stream.
+- The mesh owns retransmission and reassembly. The multistream path has a
+  **bounded adaptive** scheme (EWMA RTT, derived RTO, cwnd that grows on ack and
+  halves on timeout, per-tick pacing). It is deliberately simple: no SACK and no
+  fast retransmit. Production still needs a real pacing clock, a path-aware
+  sender, and a response to sustained loss on a metered or battery-powered link.
+- Multiplexing is implemented: each stream id has its own sender/reassembler, so
+  loss on one stream does not block another. Ordering is still enforced *inside*
+  one stream (head-of-line blocking within a stream is intentional).
+- The hardened mux drops and counts a corrupt datagram and lets retransmission
+  repair it; an unauthenticated packet cannot end a healthy stream. The legacy
+  `move_stream` driver remains strict for its original evidence test.
 - Fragment size is a mesh choice, not a discovered path MTU. The 512-byte default
   is conservative; a larger value must stay under the overlay and outer path
   budgets, including any WireGuard and relay encapsulation.
 - The layer carries no cryptography. Confidentiality and authentication come
   from the userspace overlay (the WireGuard-style carrier) before a frame
-  reaches `DatagramIo`; a relay still forwards only ciphertext. Transport
-  encryption and key agreement therefore remain a prerequisite of the real
-  overlay, not of this prototype.
+  reaches `DatagramIo`; a relay still forwards only ciphertext. The loopback UDP
+  endpoint in `mesh_endpoint` is therefore **plaintext**: the join token and
+  membership approval gate access, but a LAN observer sees the RPC bodies until
+  transport encryption lands.
 - The wire format is versioned (`PROTOCOL_VERSION`) and fixed for the spike. A
   future format change needs a version bump and a negotiation rule; there is no
   negotiation today.
@@ -95,6 +143,14 @@ exists.
   whole reassembled stream matches the source byte for byte.
 - The ACK and fragment counters are diagnostics, not a billing or audit record.
   MESH-15 audit remains later work.
+- Binding a non-loopback UDP address is an explicit opt-in
+  (`allow_non_loopback` / `--lan`). The default loopback bind is the test and
+  emulator path; LAN pairing is a deliberate action, not an ambient service.
+- The `zero-meshd` file handler performs no model calls. `prompt` queues to
+  `inbox.jsonl` for an agent/daemon; `share` writes an artifact, and
+  `sessions.list`/`transcript` read JSONL. `steer`, `approval.respond`, and
+  `secret.submit` are typed `unsupported_method` responses until their providers
+  exist.
 
 ## What would change it
 

@@ -7,6 +7,9 @@ artifacts and an SBOM with each release).
 The implementation is `zero_cli::packaging` (`crates/zero-cli/src/packaging.rs`).
 It is local and offline: it hashes, signs, verifies, and reads or writes one
 strict-JSON file. It does not build archives, upload them, or contact a server.
+The release-set assembly (`assemble_release_set`) and the Android release
+signing contract are documented under
+[Release builds and Android signing](#release-builds-and-android-signing-t-pub-08-t-pub-09).
 
 The update and rollback half of INST-08/INST-10 (T-INST-04) is implemented in
 `zero_cli::update` (`crates/zero-cli/src/update.rs`) and documented under
@@ -129,26 +132,71 @@ canonical bytes with Ed25519, and returns:
 ```
 
 `verify_signed(signed, public_key)` validates the manifest, decodes a strict
-64-byte signature, and calls `VerifyingKey::verify_strict`. `verify_embedded`
-uses `EMBEDDED_KEY_B64`, the public key compiled into the installer (INST-02).
+64-byte signature, and calls `VerifyingKey::verify_strict`. It is the explicit
+path: a test, fixture, or mirrored key is passed in by the caller.
 
-> **Placeholder key.** `EMBEDDED_KEY_B64` in the source is a clearly marked
-> test key. Release tooling replaces it with the public half of the offline
-> release signing key. The production module never derives or stores a private
-> key; the matching private half of the placeholder exists only under
-> `#[cfg(test)]` so the embedded-key path is exercised end to end. A structural
-> test scans the crate for PEM private keys and refuses the build if one is
-> found.
+`verify_embedded(signed)` uses the release key configured for the build
+(INST-02). There is **no built-in or placeholder key**:
+
+- A release build sets `ZERO_RELEASE_PUBKEY_B64` to the base64 (`STANDARD`,
+  padded) public half of the offline signing key. `option_env!` embeds it at
+  compile time.
+- If the build had no value, `verify_embedded` reads the same variable from the
+  process environment, for local or CI verification.
+- If neither source supplies a key, the result is the typed
+  `PackagingErrorKind::Unavailable` (`zero.packaging.unavailable`). It never
+  falls back to a test key and never verifies a manifest.
+- A malformed value is refused; an all-zero placeholder is refused as
+  `unavailable`. Errors never contain key bytes.
+
+The compile-time value wins over the runtime value, so a released binary cannot
+be redirected with an environment variable.
+
+### Key provisioning
+
+1. **Generate the key offline.** On an air-gapped or release-operator machine,
+   create an Ed25519 key pair with a reviewed tool. Keep the private half in the
+   offline signer or HSM; never commit it, copy it into CI, or put it in a
+   build environment variable.
+2. **Publish the public half.** Encode the 32-byte public key as base64
+   `STANDARD` with padding. This is the only key material that reaches the
+   repository or a build.
+3. **Inject it at build time.** Set `ZERO_RELEASE_PUBKEY_B64` to that value in
+   the release build environment. Do not check it into source: a checked-in
+   constant is the placeholder failure this flow replaces.
+4. **Guard the build.** Run `assert_release_key_configured()` before building or
+   publishing artifacts. It returns `Unavailable` when no key is configured (or
+   an all-zero placeholder), and an error when the value does not decode to a
+   valid Ed25519 public key. Make the CI/packaging step exit non-zero on that
+   error, so a keyless release cannot ship.
+5. **Sign separately.** The manifest is signed by the offline signer with
+   `sign_manifest`; the build only needs the public half.
+6. **Rotate deliberately.** Generate a new pair, build the next release with the
+   new public key, and keep the old public key only in the verification tooling
+   for releases that are still supported. A rotation changes the embedded key,
+   so old releases continue to verify with the old binary and new releases with
+   the new one. Publish the rotation with the release notes and update the CI
+   secret that holds the public value. Never reuse a test or placeholder key.
+7. **Verify locally when needed.** Set `ZERO_RELEASE_PUBKEY_B64` in the shell for
+   a one-off verification, or call `verify_signed` with an explicit key. A test
+   must use `verify_signed`, never `verify_embedded`.
+
+A structural test scans the crate for PEM private keys and refuses the build if
+one is found; a second assertion pins the absence of the retired placeholder key
+in production code.
 
 Recommended release flow:
 
-1. Build and archive each target, recording SHA-256 and size.
-2. Run `sbom_from_cargo_lock` over the release checkout's `Cargo.lock`.
-3. Build the manifest with `ReleaseManifest::new`.
-4. `verify_sbom(&manifest, lock_text)`.
-5. Sign on the offline signer with `sign_manifest`.
-6. Publish the archives, the manifest, and the SBOM.
-7. The installer calls `load_signed` then `verify_embedded`.
+1. Confirm `assert_release_key_configured()` succeeds with the release public
+   key in the build environment.
+2. Build and archive each target, recording SHA-256 and size.
+3. Run `sbom_from_cargo_lock` over the release checkout's `Cargo.lock`.
+4. Build the manifest with `ReleaseManifest::new`.
+5. `verify_sbom(&manifest, lock_text)`.
+6. Sign on the offline signer with `sign_manifest`.
+7. Publish the archives, the manifest, and the SBOM.
+8. The installer calls `load_signed` then `verify_embedded`. A keyless build
+   refuses the manifest instead of trusting it.
 
 ## SBOM
 
@@ -197,8 +245,169 @@ contains key material.
 | `limit_exceeded` | A count, field, or file exceeds its bound. |
 | `io` | The manifest file could not be read or written. |
 | `json` | The file is not strict JSON matching the schema. |
+| `unavailable` | No release public key is configured, or the configured key is an all-zero placeholder. Set `ZERO_RELEASE_PUBKEY_B64` before building or releasing. |
 
-## Update and rollback (T-INST-04)
+## Release builds and Android signing (T-PUB-08, T-PUB-09)
+
+Requirements: PUB-05 (signed APK/AAB and CLI artifacts with a non-placeholder
+key, an SBOM, and fail-closed update verification) and PUB-11 (release CI that
+builds and signs with the signature verified before publishing). The Android
+side lives in `android/app/build.gradle.kts` and
+`android/app/proguard-rules.pro`; the workflow is
+`.github/workflows/release.yml`.
+
+### The release-set function
+
+`assemble_release_set(request, signer)` (`zero_cli::packaging`) assembles one
+CLI release artifact and returns a `CliReleaseSet`: the executable digest and
+size, the archive name, and the signed manifest. The steps are:
+
+1. `embedded_public_key()` — fail closed **before any work**: no configured
+   `ZERO_RELEASE_PUBKEY_B64` means `unavailable`, and no release set exists.
+2. The executable is read and hashed (SHA-256, lowercase hex); an empty
+   executable is refused.
+3. The SBOM is derived from the release checkout's `Cargo.lock` with
+   `sbom_from_cargo_lock`.
+4. `ReleaseManifest::new` builds the manifest: exactly one artifact entry,
+   named by `artifact_name`, whose digest and size are the **executable's**.
+5. `sign_manifest` signs the canonical bytes with `signer`.
+6. `verify_embedded` must accept the result. A signer that is not the holder
+   of the configured release key fails with `signature_invalid`, so no other
+   key can produce a shippable set.
+
+The release owner runs this function on the signer machine with the private
+Ed25519 key; the build and CI only ever see the public half.
+
+### Android release signing, fail closed
+
+`android/app/build.gradle.kts` configures `signingConfigs.release` only when
+**all four** of these environment variables are present and non-blank:
+
+| Variable | Meaning |
+|---|---|
+| `ZERO_ANDROID_KEYSTORE` | Absolute path to the keystore file. The keystore is never committed. |
+| `ZERO_ANDROID_KEYSTORE_PASSWORD` | Keystore password. |
+| `ZERO_ANDROID_KEY_ALIAS` | Key alias inside the keystore. |
+| `ZERO_ANDROID_KEY_PASSWORD` | Password for that key. |
+
+If any is missing, the signing config is left unassigned and `packageRelease`
+/ `bundleRelease` fail with a message naming every missing variable. A
+release build can never fall back to the debug key or silently produce an
+unsigned artifact. `lintRelease`, unit tests, and debug builds are
+deliberately not gated: they do not produce a signed artifact. The reads go
+through Gradle `providers.environmentVariable`, so the configuration cache
+invalidates when the variables change.
+
+Version inputs are overridable for CI (store/release-checklist.md Section 1):
+
+| Variable | Rule | Default |
+|---|---|---|
+| `ZERO_VERSION_CODE` | Positive integer (Play version code). Malformed values fail the build. | `1` |
+| `ZERO_VERSION_NAME` | Starts alphanumeric, only letters, digits, `.`, `+`, `-`, no `..`, at most 32 chars. Malformed values fail the build. | `0.1.0` |
+
+The release build type runs R8 (`isMinifyEnabled = true`) with
+`proguard-android-optimize.txt` plus `proguard-rules.pro`, sets
+`isDebuggable = false`, and writes the mapping to
+`app/build/outputs/mapping/release/mapping.txt`. The rules file keeps:
+
+- `ai.zero.core.mesh.**` — the mesh wire layer (frame codec, UDP client,
+  handshake, offline queue, Ed25519/BLAKE3 primitives), whole and unrenamed;
+- `ai.zero.core.model.**` — the JSON RPC models and their generated
+  kotlinx.serialization serializers;
+- the `kotlinx.serialization.json` companion/serializer() lookup surface;
+- constructors of `ListenableWorker` subclasses, because WorkManager
+  instantiates `QueueRetryWorker` reflectively;
+- and it downgrades BouncyCastle's missing optional Java classes and
+  UnifiedPush's runtime action resolution to warnings (`-dontwarn`).
+
+### Throwaway-keystore verification (local, never committed)
+
+End-to-end check that the release path really signs, without touching the
+production key. PowerShell, `JAVA_HOME` = the Android Studio JBR, run from
+`android/`:
+
+```powershell
+# 1. One-time: a throwaway keystore in the temp directory (never committed).
+& "$env:JAVA_HOME\bin\keytool.exe" -genkeypair `
+  -keystore "$env:TEMP\zero-test-release.jks" -storetype PKCS12 -alias zero-test `
+  -keyalg RSA -keysize 4096 -validity 10000 -storepass zero-throwaway-store-pass `
+  -dname "CN=Zero Throwaway Release, OU=Release, O=Zero, C=US"
+
+# 2. Signed release bundle.
+$env:ZERO_ANDROID_KEYSTORE = "$env:TEMP\zero-test-release.jks"
+$env:ZERO_ANDROID_KEYSTORE_PASSWORD = "zero-throwaway-store-pass"
+$env:ZERO_ANDROID_KEY_ALIAS = "zero-test"
+$env:ZERO_ANDROID_KEY_PASSWORD = "zero-throwaway-store-pass"
+.\gradlew.bat :app:bundleRelease
+
+# 3. Signature check: the AAB must be JAR-signed.
+$aab = "app\build\outputs\bundle\release\app-release.aab"
+& "$env:JAVA_HOME\bin\jarsigner.exe" -verify $aab
+
+# 4. Fail-closed proof: a fresh shell WITHOUT the four variables.
+.\gradlew.bat :app:bundleRelease   # must fail naming the missing variables
+```
+
+### Release CI
+
+`.github/workflows/release.yml` runs on a `v*` tag or a manual dispatch. It:
+
+1. refuses to start without `ZERO_RELEASE_PUBKEY_B64`, and, on a tag build,
+   without the repository variable `ZERO_VERSION_CODE`;
+2. derives `ZERO_VERSION_NAME` from the tag (strips the leading `v`);
+3. builds the CLI with `cargo build --release -p zero-cli` so
+   `option_env!` embeds the release public key, then runs the packaging
+   suite (`cargo test -p zero-cli packaging`), which exercises the
+   fail-closed assembly and verifies a release set against the configured
+   key;
+4. archives the CLI under its `artifact_name`, writes the SHA-256, the
+   manifest inputs for the offline signer, and the small SBOM (artifact
+   digest + version + profile, as PUB-05 allows);
+5. decodes the Android upload keystore from
+   `ZERO_ANDROID_KEYSTORE_B64` and runs `:app:bundleRelease` with the
+   signing variables from secrets;
+6. fails the job unless `jarsigner -verify` reports `jar verified` and the
+   R8 mapping exists;
+7. uploads the AAB, the mapping, the CLI archive, the manifest inputs, and
+   the SBOM, with `if-no-files-found: error`.
+
+**Key custody.** Only public inputs live in CI:
+
+| CI input | What it is |
+|---|---|
+| Secret `ZERO_RELEASE_PUBKEY_B64` | The **public** half of the Ed25519 manifest signing key. |
+| Secret `ZERO_ANDROID_KEYSTORE_B64` | The Android **upload** keystore, base64. |
+| Secrets `ZERO_ANDROID_KEYSTORE_PASSWORD`, `ZERO_ANDROID_KEY_ALIAS`, `ZERO_ANDROID_KEY_PASSWORD` | The upload keystore credentials. |
+| Repository variable `ZERO_VERSION_CODE` | The Play version code; the release owner bumps it per release. |
+
+The Ed25519 **private** signing key is held outside CI on the release
+operator's signer; CI never sees it, so CI cannot produce the signed CLI
+manifest — the release owner runs `assemble_release_set` offline and attaches
+the signed manifest to the release. The **production** Android app signing
+key is held by Play App Signing; the CI keystore is only the upload key, and
+a new one can be reset with Play support if it leaks.
+
+**Rotation.** Ed25519: generate a new pair offline, update the
+`ZERO_RELEASE_PUBKEY_B64` secret, build the next release with it, and keep
+the old public key only in verification tooling for releases still
+supported; publish the rotation with the release notes. Android: generate a
+new upload keystore, update the three secrets plus `ZERO_ANDROID_KEYSTORE_B64`,
+and record the new certificate digest in the release notes; the production
+key at Play is unaffected and is rotated only through Play App Signing
+(Play support, per-app). Never reuse a throwaway or test key.
+
+### What remains manual
+
+- **Play upload**: `bundletool`/Play Console upload of the AAB, staged
+  rollout percentages, and the 24-hour crash-free check
+  (store/release-checklist.md Sections 6-7).
+- **Signed CLI manifest**: produced on the offline signer by
+  `assemble_release_set` with the private key; CI uploads only the inputs.
+- **Production key custody**: the Ed25519 private key and the Play app
+  signing key never enter CI, the repository, or a build environment.
+- **Physical-device smoke test** on the R8 build (pair, list sessions, send
+  a prompt) — release-checklist Section 6.
+
 
 Requirements: INST-04 (clean temporary directories; the install lock and
 terminal restore belong to the installer), INST-08 (install, update atomically
@@ -231,8 +440,10 @@ anything is written.
 
 ### Verification
 
-`verify_update(artifact, policy)` uses the embedded key (INST-02);
-`verify_update_with_key` takes an explicit key. The policy names the expected
+`verify_update(artifact, policy)` uses the configured release key (INST-02) and
+fails closed with `unavailable` when none is set; `verify_update_with_key` takes
+an explicit key, which is what the tests and a mirrored-key caller use. The
+policy names the expected
 target (`UpdatePolicy::expected_target`), the installed version, and whether a
 downgrade is allowed. Checks run in this order, touching no files:
 
@@ -383,7 +594,7 @@ Run on Windows from the repository root on 2026-11-26:
 
 ```text
 $env:CARGO_INCREMENTAL='0'; cargo test -p zero-cli packaging -j 1
-running 10 tests ... test result: ok. 10 passed; 0 failed
+running 15 tests ... test result: ok. 15 passed; 0 failed
 
 $env:CARGO_INCREMENTAL='0'; cargo clippy -p zero-cli --all-targets -j 1 -- -D warnings
 Finished `dev` profile ... (no warnings)
@@ -391,16 +602,21 @@ Finished `dev` profile ... (no warnings)
 
 | Test | What it checks |
 |---|---|
-| `canonical_bytes_and_signature_round_trip` | Deterministic bytes and hash; list order does not change either; sign and verify with the test key. |
-| `embedded_key_verifies_a_signed_manifest` | The signed manifest verifies with `EMBEDDED_KEY_B64` (the T-INST-01 done criterion). |
-| `a_tampered_manifest_and_a_tampered_signature_fail` | A changed artifact digest, zero signature, and short signature all fail. |
+| `canonical_bytes_and_signature_round_trip` | Deterministic bytes and hash; list order does not change either; sign and verify with an explicitly passed key. |
+| `verify_embedded_fails_closed_without_a_configured_key` | With no `ZERO_RELEASE_PUBKEY_B64`, `verify_embedded`, `embedded_public_key`, and `assert_release_key_configured` return `unavailable` with the variable named; with a key configured, the guard parses it and a different key still fails. |
+| `a_test_key_is_only_usable_through_verify_signed` | A generated test key verifies through `verify_signed`; the embedded path still refuses it when no release key is configured. |
+| `signed_manifest_round_trips_with_a_generated_key` | Sign, verify, serialize, parse, and verify again with a generated key. |
+| `a_tampered_manifest_and_a_tampered_signature_fail` | A changed artifact digest, zero signature, and short signature all fail against the explicit key. |
 | `a_wrong_key_fails` | A different Ed25519 key fails and the error leaks no key material. |
+| `assemble_release_set_refuses_without_a_release_key` | The Done criterion for PUB-05: with no `ZERO_RELEASE_PUBKEY_B64`, assembly refuses with `unavailable` naming the variable, even though a signing key was supplied; with a key baked in at compile time, a test key still fails with `signature_invalid`. |
+| `assemble_release_set_signs_and_verifies_with_the_configured_key` | With the release public key configured at runtime, assembly hashes the executable, names the artifact after the helper, verifies through `verify_embedded`, matches the SBOM against the lock, and survives a save/load round trip. |
+| `a_tampered_release_set_digest_is_refused` | A changed-but-well-formed digest fails the signature; a malformed digest fails validation before the signature is checked. |
 | `validation_rejects_duplicates_bad_sha_and_unknown_targets` | Duplicate targets and names, uppercase/short digests, zero bytes, unknown targets, bad channel, path-like version, empty artifacts, empty SBOM. |
 | `artifact_names_cover_the_six_targets` | All six archive names, `.zip` vs `.tar.gz`, `zero.exe`, no separators; unknown target and bad version refused. |
 | `sbom_parses_dedupes_sorts_and_stays_bounded` | Fixture parse, dedupe, sort, licence text, workspace source, 4096-component bound. |
 | `verify_sbom_matches_the_lock_and_rejects_a_changed_count` | Matching SBOM passes; an extra component fails on the count. |
 | `save_and_load_round_trip_and_json_is_strict` | Atomic save/replace, load, embedded verification, unknown field, duplicate field, and over-size file refused. |
-| `no_private_key_or_network_surface_is_shipped` | Production source has no private-key derivation and no network imports; crate scan finds no PEM or key file. |
+| `no_private_key_or_network_surface_is_shipped` | Production source has no private-key derivation and no network imports, reads the key through `option_env!("ZERO_RELEASE_PUBKEY_B64")`, and does not contain the retired placeholder or a test-key helper; crate scan finds no PEM or key file. |
 
 ## Kernel bootstrap (T-INST-06)
 
@@ -1274,9 +1490,24 @@ above.
 - This task ships the manifest, naming, SBOM, and signing surface. It does not
   build archives, upload them, or run the six-target release matrix; those
   belong to T-TST-01 and the installer tasks.
-- The embedded key is a placeholder until release tooling replaces it. A
-  manifest signed by this test key proves the verification path, not a
-  production release.
+- The release-set artifact entry records the **executable's** SHA-256 and size,
+  not the archive bytes and not the update payload-tree digest of
+  T-INST-04. A manifest intended to drive `zero update` must be signed by the
+  offline signer against the payload-tree digest of the decoded archive;
+  `assemble_release_set` is the publishing-digest path (PUB-05).
+- CI cannot produce the signed CLI manifest: the Ed25519 private key is held
+  outside CI by design. `.github/workflows/release.yml` uploads the manifest
+  inputs, and the release owner runs `assemble_release_set` offline and
+  attaches the signed manifest (see "What remains manual").
+- Android CI signs with the **upload** keystore from GitHub secrets; the
+  production app signing key stays at Play. The release workflow has not been
+  executed on a hosted runner in this environment; it was authored against
+  the verified local commands and the existing `android.yml` job shape.
+- No key is embedded by default. A release build must set
+  `ZERO_RELEASE_PUBKEY_B64` and pass `assert_release_key_configured()`; without
+  it, `verify_embedded` fails closed with `unavailable`. A manifest signed by a
+  fixture key proves the explicit `verify_signed` path, not a production
+  release.
 - SBOM licences are reported as `see package metadata`; licence resolution
   against package metadata is not implemented here.
 - `save_signed` fsyncs the file before renaming. It does not fsync the parent

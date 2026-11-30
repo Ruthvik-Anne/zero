@@ -5,9 +5,12 @@
 //! completion. Anything else prints the closest action name and exits non-zero.
 
 mod line;
+mod opencode_serve;
+mod login;
 
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zero_store::sqlite::SqliteStore;
 use zero_types::ErrorCode;
 use zero_types::paths::{self, PathKind};
@@ -42,8 +45,8 @@ fn main() -> ExitCode {
     let rest = &args[1..];
     match verb {
         "resume" => resume(rest),
-        "login" => login(rest),
-        "logout" => logout(rest),
+        "login" => login::login(rest),
+        "logout" => login::logout(rest),
         "doctor" => doctor(rest),
         "install" => install(rest),
         "update" => update(rest),
@@ -77,10 +80,11 @@ verbs:
   login <provider>                 sign in to a provider
   logout <provider>                remove a provider's credentials
   doctor [--json]                  diagnose this installation
+  doctor --opencode-serve [URL]    check gated free models (Halcyon mode required)
   install [--non-interactive]      install binaries and services
   update [--check]                 apply or check a signed update
   uninstall [--purge]              remove Zero; offer to trash its data
-  service <status|start|stop>      manage the background service
+  service <status|start|stop> [--data-dir DIR] [--port P] [--provider scripted|opencode-serve] manage the zero-daemon
   completion <shell>               print shell completion
 
 global: --data-dir DIR, --version"
@@ -138,29 +142,12 @@ fn resume(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn login(args: &[String]) -> ExitCode {
-    let Some(provider) = args.first().filter(|a| !a.starts_with('-')) else {
-        eprintln!("login: name a provider, for example `zero login openai`");
-        return ExitCode::from(2);
-    };
-    // The credential store lands in M5. Until then, say so instead of pretending.
-    report_error(
-        ErrorCode::Unavailable,
-        &format!("credential storage for `{provider}` is not built in this milestone"),
-    );
-    ExitCode::FAILURE
-}
-
-fn logout(args: &[String]) -> ExitCode {
-    let Some(provider) = args.first().filter(|a| !a.starts_with('-')) else {
-        eprintln!("logout: name a provider");
-        return ExitCode::from(2);
-    };
-    println!("no stored credential for `{provider}` in this installation");
-    ExitCode::SUCCESS
-}
-
 fn doctor(args: &[String]) -> ExitCode {
+    // The gated free-model check is a diagnostic in its own right; it resolves
+    // the Halcyon mode gate before touching the server (PUB-04).
+    if args.iter().any(|a| a == "--opencode-serve" || a.starts_with("--opencode-serve=")) {
+        return opencode_serve::check(args);
+    }
     let json = args.iter().any(|a| a == "--json");
     let data = data_root(args);
     let config = match take_value(args, "--data-dir") {
@@ -264,19 +251,232 @@ fn uninstall(args: &[String]) -> ExitCode {
 }
 
 fn service(args: &[String]) -> ExitCode {
-    match args.first().map(String::as_str) {
+    // T-PUB-01: the verb manages the zero-daemon background service. The
+    // unit rendering in the library stays the install-time contract; here
+    // the verbs drive the daemon's heartbeat file, and the one process spawn
+    // lives in this shell because the service module is execution-free.
+    let verb = args.first().map(String::as_str);
+    let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
+    match verb {
         Some("status") => {
-            println!("service: not installed");
-            ExitCode::SUCCESS
+            let data = data_root(rest);
+            match zero_cli::service::read_daemon_heartbeat(&data) {
+                Ok(None) => {
+                    println!("service: not installed");
+                    ExitCode::SUCCESS
+                }
+                Ok(Some(beat)) => {
+                    let now = now_ms_u64();
+                    let label = if beat.is_running(now) {
+                        "running"
+                    } else if beat.state == "stopped" {
+                        "stopped"
+                    } else {
+                        "unresponsive"
+                    };
+                    println!(
+                        "service: {label} (pid {}, port {}, bind {})",
+                        beat.pid, beat.port, beat.bind
+                    );
+                    println!("  provider {} model {}", beat.provider, beat.model);
+                    println!("  last seen {} ms ago at {}", now.saturating_sub(beat.ts_ms), beat.ts_ms);
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("service: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         }
-        Some("start") | Some("stop") => {
-            report_error(ErrorCode::Unavailable, "no service unit is installed");
-            ExitCode::FAILURE
-        }
+        Some("start") => service_start(rest),
+        Some("stop") => service_stop(rest),
         _ => {
             eprintln!("service: expected status, start, or stop");
+            eprintln!("  zero service status                 report the daemon heartbeat");
+            eprintln!("  zero service start [flags]          start the zero-daemon");
+            eprintln!("  zero service stop                   stop it through the heartbeat file");
+            eprintln!("  start flags: --data-dir DIR --port P --provider scripted|opencode-serve --model ID --lan");
             ExitCode::from(2)
         }
+    }
+}
+
+fn now_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `zero service start`: resolve the flags, refuse a duplicate start, spawn
+/// `zero-daemon`, and wait for it to confirm through the heartbeat file.
+fn service_start(rest: &[String]) -> ExitCode {
+    let data = data_root(rest);
+    let port: u16 = match take_value(rest, "--port") {
+        Some(value) => match value.parse() {
+            Ok(port) => port,
+            Err(error) => {
+                eprintln!("service: --port: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => 0,
+    };
+    let provider = take_value(rest, "--provider")
+        .unwrap_or_else(|| zero_cli::service::DAEMON_PROVIDER_SCRIPTED.to_string());
+    let model = match take_value(rest, "--model") {
+        Some(model) => model,
+        None => match zero_cli::service::default_daemon_model(&provider) {
+            Ok(model) => model,
+            Err(error) => {
+                eprintln!("service: {error}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let lan = rest.iter().any(|arg| arg == "--lan");
+    let args = match zero_cli::service::daemon_start_args(&data, port, &provider, &model, lan) {
+        Ok(args) => args,
+        Err(error) => {
+            eprintln!("service: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let command = zero_cli::service::render_daemon_start_command(&data, port, &provider, &model, lan)
+        .expect("validated above");
+
+    match zero_cli::service::read_daemon_heartbeat(&data) {
+        Ok(Some(beat)) if beat.is_running(now_ms_u64()) => {
+            println!(
+                "service: already running (pid {}, port {})",
+                beat.pid, beat.port
+            );
+            return ExitCode::SUCCESS;
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("service: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    // The daemon binary ships next to the CLI binary.
+    let bin = match std::env::current_exe() {
+        Ok(exe) => exe
+            .parent()
+            .map(|dir| dir.join(format!("zero-daemon{}", std::env::consts::EXE_SUFFIX)))
+            .unwrap_or_else(|| PathBuf::from(format!("zero-daemon{}", std::env::consts::EXE_SUFFIX))),
+        Err(error) => {
+            eprintln!("service: cannot locate this executable: {error}");
+            println!("run the daemon directly instead:  {command}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !bin.exists() {
+        eprintln!(
+            "service: the zero-daemon binary is not next to the zero CLI (looked at {})",
+            bin.display()
+        );
+        println!("run the daemon directly instead:  {command}");
+        return ExitCode::FAILURE;
+    }
+
+    let spawn = Command::new(&bin)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut child = match spawn {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("service: cannot start {}: {error}", bin.display());
+            println!("run the daemon directly instead:  {command}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let pid = child.id();
+
+    // The daemon confirms by writing a live heartbeat; a provider that
+    // refuses to start (for example an unconstructible Halcyon gate) exits
+    // immediately and is reported honestly here.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            eprintln!(
+                "service: the daemon exited during startup ({}); check the provider flags",
+                status.code().unwrap_or(-1)
+            );
+            println!("command: {command}");
+            return ExitCode::FAILURE;
+        }
+        if let Ok(Some(beat)) = zero_cli::service::read_daemon_heartbeat(&data) {
+            if beat.is_running(now_ms_u64()) && beat.pid == pid {
+                println!("service: started (pid {}, port {})", beat.pid, beat.port);
+                println!("  {command}");
+                return ExitCode::SUCCESS;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!("service: the daemon did not report a heartbeat within 10 s");
+            println!("command: {command}");
+            let _ = child.kill();
+            let _ = child.wait();
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `zero service stop`: write the stop file the daemon polls for and wait
+/// for its heartbeat to confirm.
+fn service_stop(rest: &[String]) -> ExitCode {
+    let data = data_root(rest);
+    let beat = match zero_cli::service::read_daemon_heartbeat(&data) {
+        Ok(Some(beat)) => beat,
+        Ok(None) => {
+            report_error(
+                ErrorCode::Unavailable,
+                "no daemon heartbeat is installed; nothing to stop",
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("service: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !beat.is_running(now_ms_u64()) {
+        println!(
+            "service: the daemon is not running (last state {}, {} ms ago)",
+            beat.state,
+            now_ms_u64().saturating_sub(beat.ts_ms)
+        );
+        return ExitCode::SUCCESS;
+    }
+    if let Err(error) = zero_cli::service::write_daemon_stop(&data) {
+        eprintln!("service: {error}");
+        return ExitCode::FAILURE;
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match zero_cli::service::read_daemon_heartbeat(&data) {
+            Ok(Some(beat)) if !beat.is_running(now_ms_u64()) => {
+                println!("service: stopped (pid {})", beat.pid);
+                return ExitCode::SUCCESS;
+            }
+            // A torn read while the daemon rewrites its heartbeat: retry.
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            eprintln!(
+                "service: stop requested, but the daemon has not confirmed within 10 s (pid {})",
+                beat.pid
+            );
+            return ExitCode::FAILURE;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

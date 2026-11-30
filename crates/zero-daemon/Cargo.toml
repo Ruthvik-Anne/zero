@@ -8,15 +8,29 @@ license.workspace = true
 name = "zero-worker"
 path = "src/bin/zero-worker.rs"
 
+[[bin]]
+name = "zero-daemon"
+path = "src/bin/zero-daemon.rs"
+
 [dependencies]
 zero-types = { workspace = true }
 zero-store = { workspace = true }
 zero-agent = { workspace = true }
 zero-policy = { workspace = true }
 zero-sched = { workspace = true }
+# T-PUB-01/T-PUB-05: the daemon serves the mesh RPC surface (zero-mesh),
+# runs real provider turns (zero-model), and wires the gated free-model
+# provider behind a Halcyon mode gate (zero-halcyon). All workspace deps.
+zero-mesh = { workspace = true }
+zero-model = { workspace = true }
+zero-halcyon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The owner key file uses the same base64 seed format as zero-meshd, and the
+# seed itself comes from the OS via getrandom. Workspace deps only.
+base64 = { workspace = true }
+getrandom = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

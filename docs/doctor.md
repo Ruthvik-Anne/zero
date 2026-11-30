@@ -737,6 +737,42 @@ literal plus a temporary directory:
 - `tests/independent.rs` keeps the T-DOC-01 guarantee: the binary runs with the
   daemon dead, reports `daemon: not contacted`, and serializes 13 named checks.
 
+## The `--opencode-serve` diagnostic
+
+`zero doctor --opencode-serve [URL]` is a separate mode, not one of the 13
+independent checks: it resolves the Halcyon mode gate and then talks to a local
+`opencode serve` instance, so it needs the gate inputs the independent core never
+touches.
+
+| Option | Meaning | Default |
+|---|---|---|
+| URL (positional after `--opencode-serve`) | server base URL | `http://127.0.0.1:4096` |
+| `--model ID` | free model to use for `--prompt` | `big-pickle` |
+| `--prompt TEXT` | run one gated turn instead of a probe | probe only |
+| `--workspace DIR` | workspace to discover the mode in | current directory |
+| `--project-id ID` | required project binding (or `ZERO_HALCYON_PROJECT_ID`) | none; refused without one |
+| `--pins PATH` | pinned Halcyon key set | `<config>/halcyon-pins.json` |
+| `--trust-workspace` | the explicit HAL-12 trust decision | off; the mode stays inert |
+| `--allow-remote` | permit a non-loopback server | off |
+| `--json` | machine-readable output | human output |
+
+The server password is read from `OPENCODE_SERVER_PASSWORD` and sent as basic
+auth (`opencode`); it never appears in output. Without `--prompt` the command
+prints the server version and the free models the server offers that Zero allows;
+with it, one real turn runs and its text, token counts, and cost are printed.
+
+Failure output is typed and names the remediation, for example when no mode is
+active:
+
+```
+error zero.pol.denied: Halcyon mode is not active for project `prj_…` in …:
+no `.halcyon-mode` file was found in a trusted workspace; activate it with a
+signed mode document before using a gated model
+```
+
+The full contract, the model whitelist, and the live verification against
+opencode 2.4.1 are in `docs/opencode-serve.md`.
+
 ## Known limits
 
 These are deliberate for T-DOC-02 and are not fabricated passes:

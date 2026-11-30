@@ -33,9 +33,23 @@
 //! The prototype is deliberately single-process: `move_stream` runs both ends,
 //! so the harness can prove the Done criterion — a representative session JSONL
 //! stream moves byte-identically under loss, reordering, and duplication —
-//! without a network. A production receiver would be the remote endpoint, and a
-//! corrupt datagram would normally be dropped and the fragment waited for
-//! again rather than failing the stream; that hardening is noted in the ADR.
+//! without a network. `move_streams` does the same for several concurrent
+//! streams (a session journal and a control channel) over one carrier.
+//!
+//! [`StreamMux`] is the hardened, multiplexed endpoint. It owns one
+//! [`AdaptiveSender`] and one [`Reassembler`] per stream id, so loss on one
+//! stream never blocks another stream's contiguous prefix. It drops a datagram
+//! whose hash or structure is bad, counts it in [`TransferStats::dropped_corrupt`],
+//! and lets the sender's retransmission repair it instead of failing the whole
+//! stream. `StreamError::Corrupt` is therefore reserved for unrecoverable input
+//! (a reassembled stream that differs from its source, or an impossible frame
+//! shape at an API boundary).
+//!
+//! The sender is adaptive rather than fixed-window: it keeps an EWMA round-trip
+//! estimate and a derived retransmit timeout, grows a congestion window on each
+//! ack, halves it on a timeout, bounds both, and paces at most
+//! `pacing_fragments` frames per tick. Time is injected as `now_ms`; the module
+//! still opens no socket, starts no thread, and reads no clock.
 //!
 //! Wire format per datagram:
 //!
@@ -45,9 +59,20 @@
 //! payload | blake3 body hash truncated to 16 bytes
 //! ```
 //!
-//! An ack carries the same header with kind `1` and no payload. Integers are
-//! big-endian. Every fragment is hashed, so a flipped byte is rejected before it
-//! can enter the reassembly buffer.
+//! Kind `0` is a data fragment, `1` an acknowledgement, `2` a keepalive, and
+//! `3` a graceful close. Control frames carry no payload and no fragment index.
+//! Integers are big-endian. Every fragment is hashed, so a flipped byte is
+//! rejected before it can enter the reassembly buffer; the hardened mux drops
+//! and counts it rather than ending the stream.
+//!
+//! ### Legacy single-stream driver
+//!
+//! [`move_stream`] is the original T-MESH-07 evidence path and keeps its strict
+//! behaviour: the first corrupt datagram is `StreamError::Corrupt`, which is
+//! what `a_corrupt_datagram_fails_the_stream` asserts. Production and the
+//! multiplexed prototype use [`StreamMux`] / [`move_streams`], where a corrupt
+//! fragment is dropped, counted, and retransmitted. The ADR records this split
+//! and why the legacy test was not rewritten.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -112,6 +137,60 @@ pub const MAX_ROUNDS: u32 = 50_000;
 /// Longest accepted peer id, in bytes.
 pub const MAX_PEER_BYTES: usize = 256;
 
+/// Default number of concurrently open stream ids per endpoint.
+pub const DEFAULT_STREAMS: usize = 64;
+
+/// Largest number of concurrently open stream ids per endpoint.
+pub const MAX_STREAMS: usize = 256;
+
+/// Default initial congestion window, in fragments.
+pub const DEFAULT_INITIAL_CWND: usize = 8;
+
+/// Smallest usable congestion window, in fragments.
+pub const MIN_CWND: usize = 1;
+
+/// Default largest congestion window, in fragments.
+pub const DEFAULT_MAX_CWND: usize = 32;
+
+/// Default frame budget per stream per tick.
+pub const DEFAULT_PACING: usize = 4;
+
+/// Default initial retransmit timeout, in milliseconds.
+pub const DEFAULT_INITIAL_RTO_MS: u64 = 200;
+
+/// Smallest retransmit timeout, in milliseconds.
+pub const MIN_RTO_MS: u64 = 20;
+
+/// Largest retransmit timeout, in milliseconds.
+pub const MAX_RTO_MS: u64 = 5_000;
+
+/// Default per-stream replay window, in fragments.
+pub const DEFAULT_REPLAY_WINDOW: u32 = 1024;
+
+/// Largest accepted per-stream replay window, in fragments.
+pub const MAX_REPLAY_WINDOW: u32 = 4096;
+
+/// Default idle keepalive interval, in milliseconds.
+pub const DEFAULT_KEEPALIVE_MS: u64 = 5_000;
+
+/// Largest accepted keepalive interval, in milliseconds.
+pub const MAX_KEEPALIVE_MS: u64 = 60_000;
+
+/// Default idle timeout, in milliseconds.
+pub const DEFAULT_IDLE_MS: u64 = 30_000;
+
+/// Largest accepted idle timeout, in milliseconds.
+pub const MAX_IDLE_MS: u64 = 600_000;
+
+/// Default prototype tick length, in milliseconds.
+pub const DEFAULT_TICK_MS: u64 = 10;
+
+/// Largest accepted prototype tick length, in milliseconds.
+pub const MAX_TICK_MS: u64 = 1_000;
+
+/// Reserved stream id for carrier-wide control frames (keepalive).
+pub const CONTROL_STREAM_ID: u64 = 0;
+
 /// Domain separator for the deterministic stream id.
 const STREAM_ID_DOMAIN: &[u8] = b"zero.mesh.transport.stream.v1\0";
 
@@ -120,6 +199,15 @@ const KIND_DATA: u8 = 0;
 
 /// Frame kind for an acknowledgement.
 const KIND_ACK: u8 = 1;
+
+/// Frame kind for a keepalive.
+const KIND_KEEPALIVE: u8 = 2;
+
+/// Frame kind for a graceful close.
+const KIND_CLOSE: u8 = 3;
+
+/// Frame kind for a JSON control frame (handshake).
+const KIND_CONTROL: u8 = 4;
 
 /// A transport-layer failure.
 ///
@@ -203,11 +291,17 @@ pub trait DatagramIo {
 }
 
 /// Bounds for one session stream.
+///
+/// The legacy [`SessionStream`] uses `window` and `retransmit_after_rounds`
+/// only. [`AdaptiveSender`] and [`StreamMux`] additionally use the congestion,
+/// pacing, RTT, replay, keepalive, and idle fields; see [`Self::validate`] for
+/// every bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamConfig {
     /// Payload bytes per fragment, at most [`MAX_FRAGMENT_BYTES`].
     pub fragment_bytes: usize,
-    /// Unacknowledged fragments allowed in flight, at most [`MAX_WINDOW`].
+    /// Unacknowledged fragments allowed in flight by the legacy sender, at most
+    /// [`MAX_WINDOW`].
     pub window: usize,
     /// Out-of-order reassembly slots, at most [`MAX_BUFFERED`].
     pub max_buffered: usize,
@@ -217,10 +311,39 @@ pub struct StreamConfig {
     pub max_fragments: usize,
     /// Retransmissions allowed per fragment, at most [`MAX_RETRANSMITS`].
     pub max_retransmits: u8,
-    /// Total poll rounds before the transfer times out, at most [`MAX_ROUNDS`].
+    /// Total poll rounds or ticks before the transfer times out, at most
+    /// [`MAX_ROUNDS`].
     pub max_rounds: u32,
-    /// Rounds a fragment waits for an ack before it is resent.
+    /// Rounds a legacy fragment waits for an ack before it is resent.
     pub retransmit_after_rounds: u32,
+    /// Concurrent stream ids one [`StreamMux`] endpoint may hold, at most
+    /// [`MAX_STREAMS`].
+    pub max_streams: usize,
+    /// Initial congestion window of an [`AdaptiveSender`], in fragments.
+    pub initial_cwnd: usize,
+    /// Largest congestion window of an [`AdaptiveSender`], at most
+    /// [`MAX_WINDOW`].
+    pub max_cwnd: usize,
+    /// Frames one stream may emit per tick, at most [`MAX_WINDOW`].
+    pub pacing_fragments: usize,
+    /// Retransmit timeout before any RTT sample, in milliseconds.
+    pub initial_rto_ms: u64,
+    /// Smallest retransmit timeout, in milliseconds.
+    pub min_rto_ms: u64,
+    /// Largest retransmit timeout, in milliseconds, at most [`MAX_RTO_MS`].
+    pub max_rto_ms: u64,
+    /// Per-stream replay window, in fragments, at most
+    /// [`MAX_REPLAY_WINDOW`].
+    pub replay_window: u32,
+    /// Keepalive interval while a stream is open, in milliseconds, at most
+    /// [`MAX_KEEPALIVE_MS`].
+    pub keepalive_interval_ms: u64,
+    /// Idle timeout with no inbound traffic, in milliseconds, at most
+    /// [`MAX_IDLE_MS`].
+    pub idle_timeout_ms: u64,
+    /// Wall-clock advance per prototype tick, in milliseconds, at most
+    /// [`MAX_TICK_MS`].
+    pub tick_ms: u64,
 }
 
 impl Default for StreamConfig {
@@ -234,6 +357,17 @@ impl Default for StreamConfig {
             max_retransmits: DEFAULT_RETRANSMITS,
             max_rounds: DEFAULT_ROUNDS,
             retransmit_after_rounds: 2,
+            max_streams: DEFAULT_STREAMS,
+            initial_cwnd: DEFAULT_INITIAL_CWND,
+            max_cwnd: DEFAULT_MAX_CWND,
+            pacing_fragments: DEFAULT_PACING,
+            initial_rto_ms: DEFAULT_INITIAL_RTO_MS,
+            min_rto_ms: MIN_RTO_MS,
+            max_rto_ms: MAX_RTO_MS,
+            replay_window: DEFAULT_REPLAY_WINDOW,
+            keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
+            idle_timeout_ms: DEFAULT_IDLE_MS,
+            tick_ms: DEFAULT_TICK_MS,
         }
     }
 }
@@ -273,6 +407,56 @@ impl StreamConfig {
             1,
             self.max_rounds as usize,
         )?;
+        bounded("max_streams", self.max_streams, 1, MAX_STREAMS)?;
+        bounded("initial_cwnd", self.initial_cwnd, MIN_CWND, MAX_WINDOW)?;
+        bounded("max_cwnd", self.max_cwnd, MIN_CWND, MAX_WINDOW)?;
+        if self.initial_cwnd > self.max_cwnd {
+            return Err(StreamError::Invalid(format!(
+                "initial_cwnd is {}; max_cwnd is {} and must not be smaller",
+                self.initial_cwnd, self.max_cwnd
+            )));
+        }
+        bounded("pacing_fragments", self.pacing_fragments, 1, MAX_WINDOW)?;
+        bounded("initial_rto_ms", self.initial_rto_ms as usize, 1, MAX_RTO_MS as usize)?;
+        bounded("min_rto_ms", self.min_rto_ms as usize, 1, MAX_RTO_MS as usize)?;
+        bounded("max_rto_ms", self.max_rto_ms as usize, 1, MAX_RTO_MS as usize)?;
+        if self.min_rto_ms > self.max_rto_ms {
+            return Err(StreamError::Invalid(format!(
+                "min_rto_ms is {}; max_rto_ms is {} and must not be smaller",
+                self.min_rto_ms, self.max_rto_ms
+            )));
+        }
+        if !(self.min_rto_ms..=self.max_rto_ms).contains(&self.initial_rto_ms) {
+            return Err(StreamError::Invalid(format!(
+                "initial_rto_ms {} is outside {}..={}",
+                self.initial_rto_ms, self.min_rto_ms, self.max_rto_ms
+            )));
+        }
+        bounded(
+            "replay_window",
+            self.replay_window as usize,
+            1,
+            MAX_REPLAY_WINDOW as usize,
+        )?;
+        bounded(
+            "keepalive_interval_ms",
+            self.keepalive_interval_ms as usize,
+            1,
+            MAX_KEEPALIVE_MS as usize,
+        )?;
+        bounded(
+            "idle_timeout_ms",
+            self.idle_timeout_ms as usize,
+            1,
+            MAX_IDLE_MS as usize,
+        )?;
+        if self.idle_timeout_ms < self.keepalive_interval_ms {
+            return Err(StreamError::Invalid(format!(
+                "idle_timeout_ms {} is shorter than keepalive_interval_ms {}",
+                self.idle_timeout_ms, self.keepalive_interval_ms
+            )));
+        }
+        bounded("tick_ms", self.tick_ms as usize, 1, MAX_TICK_MS as usize)?;
         Ok(())
     }
 }
@@ -292,7 +476,11 @@ fn bounded(name: &str, value: usize, min: usize, max: usize) -> Result<(), Strea
 }
 
 /// What one transfer moved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The adaptive/multiplexed path fills every field. The legacy [`move_stream`]
+/// path fills `bytes`, `fragments`, `retransmits`, `reordered`, `duplicates`,
+/// and `cwnd` (the fixed window) and leaves the RTT and per-stream map empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferStats {
     /// Reassembled stream length in bytes; equals the source length.
     pub bytes: usize,
@@ -300,8 +488,18 @@ pub struct TransferStats {
     pub fragments: usize,
     /// Retransmissions the sender performed.
     pub retransmits: u32,
+    /// Fragments dropped because their hash or structure failed.
+    pub dropped_corrupt: u32,
     /// Unique fragments the receiver accepted out of order.
     pub reordered: u32,
+    /// Fragments repeated by the sender or the carrier and suppressed.
+    pub duplicates: u32,
+    /// Smoothed round-trip estimate in milliseconds; zero when unsampled.
+    pub rtt_ms: u64,
+    /// Smallest congestion window across the transfer's senders, in fragments.
+    pub cwnd: usize,
+    /// Bytes moved per stream id.
+    pub stream_bytes: BTreeMap<u64, usize>,
 }
 
 /// The sender half of one session stream.
@@ -503,6 +701,8 @@ pub struct Reassembler {
     received: u32,
     reordered: u32,
     duplicates: u32,
+    stale: u32,
+    replay_window: u32,
 }
 
 impl Reassembler {
@@ -529,6 +729,8 @@ impl Reassembler {
             received: 0,
             reordered: 0,
             duplicates: 0,
+            stale: 0,
+            replay_window: config.replay_window,
         })
     }
 
@@ -562,6 +764,16 @@ impl Reassembler {
         self.duplicates
     }
 
+    /// Fragments older than the replay window and refused as stale.
+    pub fn stale(&self) -> u32 {
+        self.stale
+    }
+
+    /// The per-stream replay window, in fragments.
+    pub fn replay_window(&self) -> u32 {
+        self.replay_window
+    }
+
     /// Out-of-order fragments currently buffered.
     pub fn buffered(&self) -> usize {
         self.pending.len()
@@ -581,7 +793,9 @@ impl Reassembler {
         let frame = decode_frame(bytes, self.config.fragment_bytes)?;
         match &frame {
             Frame::Data { .. } => Ok(Some(self.accept(&frame)?)),
-            Frame::Ack { .. } => Ok(None),
+            Frame::Ack { .. } | Frame::Keepalive { .. } | Frame::Close { .. } | Frame::Control { .. } => {
+                Ok(None)
+            }
         }
     }
 
@@ -645,7 +859,15 @@ impl Reassembler {
 
         let ack = encode_ack(self.stream_id, *index, self.total);
 
-        if *index < self.next || self.pending.contains_key(index) {
+        if *index < self.next {
+            if self.next - *index > self.replay_window {
+                self.stale += 1;
+            } else {
+                self.duplicates += 1;
+            }
+            return Ok(ack);
+        }
+        if self.pending.contains_key(index) {
             self.duplicates += 1;
             return Ok(ack);
         }
@@ -694,6 +916,744 @@ impl Reassembler {
         Ok(ack)
     }
 }
+
+/// Per-fragment state for [`AdaptiveSender`].
+#[derive(Debug, Clone, Copy)]
+struct AdaptiveFragment {
+    acked: bool,
+    in_flight: bool,
+    attempts: u8,
+    sent_ms: u64,
+    due_ms: u64,
+}
+
+/// Sender half of one multiplexed stream (T-MESH-07 hardening).
+///
+/// Unlike the fixed-window [`SessionStream`], this sender keeps an EWMA RTT, a
+/// derived retransmit timeout, and a bounded congestion window. The congestion
+/// window starts at [`StreamConfig::initial_cwnd`], grows by one fragment per
+/// acknowledged fragment up to [`StreamConfig::max_cwnd`], and halves (never
+/// below [`MIN_CWND`]) when a fragment times out. The RTO doubles on a timeout
+/// and is clamped to `min_rto_ms..=max_rto_ms`. [`Self::poll_at`] emits at most
+/// [`StreamConfig::pacing_fragments`] frames per tick.
+#[derive(Debug, Clone)]
+pub struct AdaptiveSender {
+    stream_id: u64,
+    total: u32,
+    bytes: usize,
+    frames: Vec<Vec<u8>>,
+    state: Vec<AdaptiveFragment>,
+    config: StreamConfig,
+    acked_count: usize,
+    in_flight_count: usize,
+    retransmits: u32,
+    cwnd: usize,
+    srtt_ms: Option<u64>,
+    rttvar_ms: u64,
+    rto_ms: u64,
+}
+
+impl AdaptiveSender {
+    /// Fragment `source` for `stream_id` with the adaptive sender.
+    pub fn new(stream_id: u64, source: &[u8], config: &StreamConfig) -> Result<Self, StreamError> {
+        if stream_id == CONTROL_STREAM_ID {
+            return Err(StreamError::Invalid(format!(
+                "stream id {CONTROL_STREAM_ID} is reserved for control frames"
+            )));
+        }
+        let base = SessionStream::new(stream_id, source, config)?;
+        let total = base.total;
+        let bytes = base.bytes;
+        let frames = base.frames;
+        let count = frames.len();
+        Ok(Self {
+            stream_id,
+            total,
+            bytes,
+            state: vec![
+                AdaptiveFragment {
+                    acked: false,
+                    in_flight: false,
+                    attempts: 0,
+                    sent_ms: 0,
+                    due_ms: 0,
+                };
+                count
+            ],
+            frames,
+            config: *config,
+            acked_count: 0,
+            in_flight_count: 0,
+            retransmits: 0,
+            cwnd: config.initial_cwnd,
+            srtt_ms: None,
+            rttvar_ms: 0,
+            rto_ms: config.initial_rto_ms,
+        })
+    }
+
+    /// The stream id carried by every frame.
+    pub fn stream_id(&self) -> u64 {
+        self.stream_id
+    }
+
+    /// Declared fragment count.
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Source length in bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Fragments acknowledged so far.
+    pub fn acked_fragments(&self) -> usize {
+        self.acked_count
+    }
+
+    /// Fragments currently in flight.
+    pub fn in_flight(&self) -> usize {
+        self.in_flight_count
+    }
+
+    /// Retransmissions performed.
+    pub fn retransmits(&self) -> u32 {
+        self.retransmits
+    }
+
+    /// Smoothed RTT in milliseconds; zero when no sample exists.
+    pub fn rtt_ms(&self) -> u64 {
+        self.srtt_ms.unwrap_or(0)
+    }
+
+    /// Current retransmit timeout in milliseconds.
+    pub fn rto_ms(&self) -> u64 {
+        self.rto_ms
+    }
+
+    /// Current congestion window in fragments.
+    pub fn cwnd(&self) -> usize {
+        self.cwnd
+    }
+
+    /// True when every fragment has been acknowledged.
+    pub fn is_complete(&self) -> bool {
+        self.acked_count == self.total as usize
+    }
+
+    /// True when every outstanding fragment has spent its retransmission budget
+    /// and its last wait has elapsed, so no further progress is possible.
+    pub fn is_stalled(&self, now_ms: u64) -> bool {
+        !self.is_complete()
+            && self.state.iter().all(|state| {
+                state.acked
+                    || (state.attempts >= self.config.max_retransmits && state.due_ms <= now_ms)
+            })
+    }
+
+    /// Frames to send at `now_ms`, bounded by the congestion window and pacing.
+    ///
+    /// Retransmissions are chosen before new fragments so a lost fragment is
+    /// repaired before the sender expands its in-flight set.
+    pub fn poll_at(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+        let pacing = self.config.pacing_fragments;
+        let max_attempts = self.config.max_retransmits;
+        let mut out = Vec::new();
+        let mut timed_out = false;
+
+        for index in 0..self.state.len() {
+            if out.len() >= pacing {
+                break;
+            }
+            let state = self.state[index];
+            if state.acked || !state.in_flight {
+                continue;
+            }
+            if now_ms >= state.due_ms && state.attempts < max_attempts {
+                let state = &mut self.state[index];
+                state.attempts = state.attempts.saturating_add(1);
+                state.sent_ms = now_ms;
+                state.due_ms = now_ms.saturating_add(self.rto_ms);
+                self.retransmits = self.retransmits.saturating_add(1);
+                timed_out = true;
+                out.push(self.frames[index].clone());
+            }
+        }
+
+        if timed_out {
+            self.cwnd = (self.cwnd / 2).max(MIN_CWND);
+            self.rto_ms = self
+                .rto_ms
+                .saturating_mul(2)
+                .min(self.config.max_rto_ms);
+            for state in &mut self.state {
+                if state.in_flight && !state.acked {
+                    state.due_ms = now_ms.saturating_add(self.rto_ms);
+                }
+            }
+        }
+
+        for index in 0..self.state.len() {
+            if out.len() >= pacing || self.in_flight_count >= self.cwnd {
+                break;
+            }
+            let state = &mut self.state[index];
+            if state.acked || state.in_flight {
+                continue;
+            }
+            state.in_flight = true;
+            state.sent_ms = now_ms;
+            state.due_ms = now_ms.saturating_add(self.rto_ms);
+            self.in_flight_count += 1;
+            out.push(self.frames[index].clone());
+        }
+
+        out
+    }
+
+    /// Retire fragment `index` after an ack and update the RTT and cwnd.
+    ///
+    /// Returns `true` when this ack retired a fragment. An unknown or duplicate
+    /// index changes nothing and returns `false`.
+    pub fn on_ack(&mut self, index: u32, now_ms: u64) -> bool {
+        let Some(state) = self.state.get(index as usize) else {
+            return false;
+        };
+        if state.acked {
+            return false;
+        }
+        let sample = if state.in_flight && state.attempts == 0 && now_ms >= state.sent_ms {
+            Some(now_ms - state.sent_ms)
+        } else {
+            None
+        };
+        let was_in_flight = state.in_flight;
+        let state = &mut self.state[index as usize];
+        state.acked = true;
+        state.in_flight = false;
+        self.acked_count += 1;
+        if was_in_flight {
+            self.in_flight_count -= 1;
+        }
+        if let Some(rtt) = sample {
+            self.update_rtt(rtt);
+        }
+        self.cwnd = (self.cwnd + 1).min(self.config.max_cwnd);
+        true
+    }
+
+    fn update_rtt(&mut self, sample_ms: u64) {
+        let sample = sample_ms.max(1);
+        let (srtt, rttvar) = match self.srtt_ms {
+            None => (sample, sample / 2),
+            Some(previous) => {
+                let difference = previous.abs_diff(sample);
+                let rttvar = (self.rttvar_ms.saturating_mul(3) + difference) / 4;
+                let srtt = (previous.saturating_mul(7) + sample) / 8;
+                (srtt, rttvar)
+            }
+        };
+        self.srtt_ms = Some(srtt);
+        self.rttvar_ms = rttvar;
+        self.rto_ms = srtt
+            .saturating_add(rttvar.saturating_mul(4))
+            .clamp(self.config.min_rto_ms, self.config.max_rto_ms);
+    }
+}
+
+/// One multiplexed endpoint: independent senders and reassemblers per stream.
+///
+/// The mux is the hardened receive path. A datagram that fails its structure or
+/// hash check is dropped and counted in [`Self::dropped_corrupt`]; the sender
+/// retransmits because no ack was produced. A data frame for an unknown stream
+/// opens a receiver only while the configured stream bound is available, so a
+/// remote peer cannot grow the map without limit.
+#[derive(Debug, Clone)]
+pub struct StreamMux {
+    config: StreamConfig,
+    senders: BTreeMap<u64, AdaptiveSender>,
+    receivers: BTreeMap<u64, Reassembler>,
+    completed: BTreeMap<u64, Vec<u8>>,
+    closed: BTreeMap<u64, bool>,
+    last_keepalive_ms: Option<u64>,
+    last_remote_ms: Option<u64>,
+    dropped_corrupt: u32,
+    dropped_unknown: u32,
+    duplicate_acks: u32,
+    reordered_total: u32,
+    duplicates_total: u32,
+    stale_total: u32,
+}
+
+impl StreamMux {
+    /// Build an empty endpoint. `config` is validated.
+    pub fn new(config: &StreamConfig) -> Result<Self, StreamError> {
+        config.validate()?;
+        Ok(Self {
+            config: *config,
+            senders: BTreeMap::new(),
+            receivers: BTreeMap::new(),
+            completed: BTreeMap::new(),
+            closed: BTreeMap::new(),
+            last_keepalive_ms: None,
+            last_remote_ms: None,
+            dropped_corrupt: 0,
+            dropped_unknown: 0,
+            duplicate_acks: 0,
+            reordered_total: 0,
+            duplicates_total: 0,
+            stale_total: 0,
+        })
+    }
+
+    /// The configuration this endpoint uses.
+    pub fn config(&self) -> &StreamConfig {
+        &self.config
+    }
+
+    /// Open an outbound stream and fragment `source`.
+    pub fn open_send(&mut self, stream_id: u64, source: &[u8]) -> Result<(), StreamError> {
+        self.check_stream_slot(stream_id)?;
+        let sender = AdaptiveSender::new(stream_id, source, &self.config)?;
+        self.senders.insert(stream_id, sender);
+        Ok(())
+    }
+
+    /// Open a receiver for a stream of `total` fragments.
+    pub fn open_recv(&mut self, stream_id: u64, total: u32) -> Result<(), StreamError> {
+        self.check_stream_slot(stream_id)?;
+        let receiver = Reassembler::new(stream_id, total, &self.config)?;
+        self.receivers.insert(stream_id, receiver);
+        Ok(())
+    }
+
+    fn check_stream_slot(&mut self, stream_id: u64) -> Result<(), StreamError> {
+        if stream_id == CONTROL_STREAM_ID {
+            return Err(StreamError::Invalid(format!(
+                "stream id {CONTROL_STREAM_ID} is reserved for control frames"
+            )));
+        }
+        if self.senders.contains_key(&stream_id)
+            || self.receivers.contains_key(&stream_id)
+            || self.completed.contains_key(&stream_id)
+        {
+            return Err(StreamError::Invalid(format!(
+                "stream {stream_id:016x} is already open or complete"
+            )));
+        }
+        if self.senders.len() + self.receivers.len() >= self.config.max_streams {
+            return Err(StreamError::Oversized(format!(
+                "{} streams are open; the limit is {}",
+                self.senders.len() + self.receivers.len(),
+                self.config.max_streams
+            )));
+        }
+        Ok(())
+    }
+
+    /// Frames to send at `now_ms` from every sender, plus a keepalive when due.
+    pub fn poll(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for sender in self.senders.values_mut() {
+            out.extend(sender.poll_at(now_ms));
+        }
+        let due = self
+            .last_keepalive_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= self.config.keepalive_interval_ms);
+        if due {
+            out.push(encode_keepalive(CONTROL_STREAM_ID));
+            self.last_keepalive_ms = Some(now_ms);
+        }
+        if self.last_remote_ms.is_none() {
+            self.last_remote_ms = Some(now_ms);
+        }
+        out
+    }
+
+    /// Route one inbound datagram. Returns the ack to send, if any.
+    ///
+    /// A corrupt or oversized datagram is dropped and counted; it never fails
+    /// the stream. Control frames are treated as keepalive activity here; the
+    /// mesh endpoint parses them above this layer.
+    pub fn on_datagram(
+        &mut self,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<Vec<u8>>, StreamError> {
+        self.last_remote_ms = Some(now_ms);
+        let frame = match decode_frame(bytes, self.config.fragment_bytes) {
+            Ok(frame) => frame,
+            Err(StreamError::Corrupt(_) | StreamError::Oversized(_)) => {
+                self.dropped_corrupt = self.dropped_corrupt.saturating_add(1);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+
+        match &frame {
+            Frame::Data {
+                stream_id,
+                total,
+                ..
+            } => {
+                if !self.receivers.contains_key(stream_id) {
+                    if self.senders.len() + self.receivers.len() >= self.config.max_streams {
+                        self.dropped_unknown = self.dropped_unknown.saturating_add(1);
+                        return Ok(None);
+                    }
+                    match Reassembler::new(*stream_id, *total, &self.config) {
+                        Ok(receiver) => {
+                            self.receivers.insert(*stream_id, receiver);
+                        }
+                        Err(StreamError::Corrupt(_) | StreamError::Oversized(_)) => {
+                            self.dropped_corrupt = self.dropped_corrupt.saturating_add(1);
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+
+                let (result, before) = {
+                    let Some(receiver) = self.receivers.get_mut(stream_id) else {
+                        self.dropped_unknown = self.dropped_unknown.saturating_add(1);
+                        return Ok(None);
+                    };
+                    let before = (
+                        receiver.reordered(),
+                        receiver.duplicates(),
+                        receiver.stale(),
+                    );
+                    (receiver.accept(&frame), before)
+                };
+
+                match result {
+                    Ok(ack) => {
+                        let Some(receiver) = self.receivers.get_mut(stream_id) else {
+                            self.dropped_unknown = self.dropped_unknown.saturating_add(1);
+                            return Ok(None);
+                        };
+                        self.reordered_total = self.reordered_total.saturating_add(
+                            receiver.reordered().saturating_sub(before.0),
+                        );
+                        self.duplicates_total = self.duplicates_total.saturating_add(
+                            receiver.duplicates().saturating_sub(before.1),
+                        );
+                        self.stale_total = self
+                            .stale_total
+                            .saturating_add(receiver.stale().saturating_sub(before.2));
+                        if receiver.is_complete() {
+                            if let Some(receiver) = self.receivers.remove(stream_id) {
+                                self.completed.insert(*stream_id, receiver.finish()?);
+                            }
+                        }
+                        Ok(Some(ack))
+                    }
+                    Err(StreamError::Corrupt(_) | StreamError::Oversized(_)) => {
+                        self.dropped_corrupt = self.dropped_corrupt.saturating_add(1);
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Frame::Ack { stream_id, index } => {
+                if let Some(sender) = self.senders.get_mut(stream_id) {
+                    if !sender.on_ack(*index, now_ms) {
+                        self.duplicate_acks = self.duplicate_acks.saturating_add(1);
+                    }
+                } else {
+                    self.dropped_unknown = self.dropped_unknown.saturating_add(1);
+                }
+                Ok(None)
+            }
+            Frame::Keepalive { .. } | Frame::Control { .. } => Ok(None),
+            Frame::Close { stream_id } => {
+                self.senders.remove(stream_id);
+                self.receivers.remove(stream_id);
+                self.closed.insert(*stream_id, true);
+                Ok(None)
+            }
+        }
+    }
+
+    /// True when every sender has been acknowledged (an endpoint with no
+    /// senders is trivially complete).
+    pub fn senders_complete(&self) -> bool {
+        self.senders.values().all(AdaptiveSender::is_complete)
+    }
+
+    /// True when any open sender has exhausted its retransmission budget.
+    pub fn is_stalled(&self, now_ms: u64) -> bool {
+        self.senders
+            .values()
+            .any(|sender| !sender.is_complete() && sender.is_stalled(now_ms))
+    }
+
+    /// True when an open sender for `stream_id` is complete.
+    pub fn sender_complete(&self, stream_id: u64) -> bool {
+        self.senders
+            .get(&stream_id)
+            .is_some_and(AdaptiveSender::is_complete)
+    }
+
+    /// The number of completed reassembled streams.
+    pub fn completed_count(&self) -> usize {
+        self.completed.len()
+    }
+
+    /// Take a completed reassembled stream.
+    pub fn take_output(&mut self, stream_id: u64) -> Option<Vec<u8>> {
+        self.completed.remove(&stream_id)
+    }
+
+    /// Take every completed reassembled stream.
+    pub fn take_completed(&mut self) -> Vec<(u64, Vec<u8>)> {
+        std::mem::take(&mut self.completed).into_iter().collect()
+    }
+
+    /// True when `stream_id` has been reassembled.
+    pub fn has_output(&self, stream_id: u64) -> bool {
+        self.completed.contains_key(&stream_id)
+    }
+
+    /// True when a close frame has been received for `stream_id`.
+    pub fn is_closed(&self, stream_id: u64) -> bool {
+        self.closed.contains_key(&stream_id)
+    }
+
+    /// Build the close frame for `stream_id` and forget its local state.
+    pub fn close(&mut self, stream_id: u64) -> Vec<u8> {
+        self.senders.remove(&stream_id);
+        self.receivers.remove(&stream_id);
+        self.closed.insert(stream_id, true);
+        encode_close(stream_id)
+    }
+
+    /// True when no inbound datagram has arrived within the idle timeout.
+    pub fn is_idle(&self, now_ms: u64) -> bool {
+        self.last_remote_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) >= self.config.idle_timeout_ms)
+    }
+
+    /// Datagrams dropped because their hash or structure failed.
+    pub fn dropped_corrupt(&self) -> u32 {
+        self.dropped_corrupt
+    }
+
+    /// Data or ack frames for a stream this endpoint never opened.
+    pub fn dropped_unknown(&self) -> u32 {
+        self.dropped_unknown
+    }
+
+    /// Duplicate acks suppressed.
+    pub fn duplicate_acks(&self) -> u32 {
+        self.duplicate_acks
+    }
+
+    /// Telemetry for this endpoint.
+    ///
+    /// For a sender-side mux `bytes` is the source size; for a receiver-side mux
+    /// it is the reassembled size. `cwnd` is the smallest sender window and
+    /// `rtt_ms` the largest smoothed estimate, so the reported values describe
+    /// the most constrained stream.
+    pub fn stats(&self) -> TransferStats {
+        let mut stream_bytes = BTreeMap::new();
+        let mut bytes = 0usize;
+        let mut fragments = 0usize;
+        let mut retransmits = 0u32;
+        let mut rtt_ms = 0u64;
+        let mut cwnd = usize::MAX;
+        let mut have_sender = false;
+
+        for (stream_id, sender) in &self.senders {
+            stream_bytes.insert(*stream_id, sender.bytes());
+            bytes = bytes.saturating_add(sender.bytes());
+            fragments = fragments.saturating_add(sender.frame_count());
+            retransmits = retransmits.saturating_add(sender.retransmits());
+            rtt_ms = rtt_ms.max(sender.rtt_ms());
+            cwnd = cwnd.min(sender.cwnd());
+            have_sender = true;
+        }
+        for (stream_id, output) in &self.completed {
+            stream_bytes.insert(*stream_id, output.len());
+            bytes = bytes.saturating_add(output.len());
+        }
+
+        TransferStats {
+            bytes,
+            fragments,
+            retransmits,
+            dropped_corrupt: self.dropped_corrupt,
+            reordered: self.reordered_total,
+            duplicates: self.duplicates_total.saturating_add(self.duplicate_acks),
+            rtt_ms,
+            cwnd: if have_sender { cwnd } else { 0 },
+            stream_bytes,
+        }
+    }
+
+    /// Fragments refused as stale (older than the per-stream replay window).
+    pub fn stale(&self) -> u32 {
+        self.stale_total
+    }
+}
+
+/// One source stream for [`move_streams`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxSource {
+    /// Stream id; must not be [`CONTROL_STREAM_ID`].
+    pub stream_id: u64,
+    /// The exact bytes to move.
+    pub data: Vec<u8>,
+}
+
+impl MuxSource {
+    /// Build a source stream.
+    pub fn new(stream_id: u64, data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            stream_id,
+            data: data.into(),
+        }
+    }
+}
+
+/// What [`move_streams`] moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuxReport {
+    /// Merged receiver telemetry: retransmits/RTT/cwnd from the sender side, and
+    /// bytes/reordering/duplicates from the receiver side.
+    pub stats: TransferStats,
+    /// Reassembled bytes per stream id.
+    pub streams: BTreeMap<u64, Vec<u8>>,
+    /// Ticks consumed.
+    pub ticks: u32,
+}
+
+/// Move several byte streams concurrently over one carrier.
+///
+/// This is the multiplexed T-MESH-07 prototype. Both endpoints run in this call
+/// and share one [`DatagramIo`]; a session journal and a control channel travel
+/// as independent stream ids, so loss on one does not block the other's
+/// contiguous prefix. Every reassembled stream is checked against its source
+/// before it is returned, and any mismatch is [`StreamError::Corrupt`].
+pub fn move_streams(
+    sources: &[MuxSource],
+    io: &mut dyn DatagramIo,
+    config: &StreamConfig,
+) -> Result<MuxReport, StreamError> {
+    config.validate()?;
+    if sources.len() > config.max_streams {
+        return Err(StreamError::Oversized(format!(
+            "{} streams were requested; the limit is {}",
+            sources.len(),
+            config.max_streams
+        )));
+    }
+
+    let mut sender_side = StreamMux::new(config)?;
+    let mut receiver_side = StreamMux::new(config)?;
+    for source in sources {
+        sender_side.open_send(source.stream_id, &source.data)?;
+        receiver_side.open_recv(
+            source.stream_id,
+            sender_side
+                .senders
+                .get(&source.stream_id)
+                .map_or(0, AdaptiveSender::frame_count)
+                .try_into()
+                .map_err(|_| {
+                    StreamError::Oversized("fragment count does not fit the wire header".into())
+                })?,
+        )?;
+    }
+
+    let peer_a = PeerId::new("mux-a").expect("a fixed peer label is valid");
+    let peer_b = PeerId::new("mux-b").expect("a fixed peer label is valid");
+
+    for tick in 0..config.max_rounds {
+        let now_ms = u64::from(tick).saturating_mul(config.tick_ms);
+        let ticks = tick.saturating_add(1);
+
+        for frame in sender_side.poll(now_ms) {
+            io.send(&peer_b, &frame)?;
+        }
+        for frame in receiver_side.poll(now_ms) {
+            io.send(&peer_a, &frame)?;
+        }
+
+        while let Some((from, datagram)) = io.recv() {
+            if from == peer_b {
+                if let Some(ack) = receiver_side.on_datagram(&datagram, now_ms)? {
+                    io.send(&peer_a, &ack)?;
+                }
+            } else if from == peer_a {
+                if let Some(ack) = sender_side.on_datagram(&datagram, now_ms)? {
+                    io.send(&peer_b, &ack)?;
+                }
+            }
+        }
+
+        if sender_side.senders_complete()
+            && sources
+                .iter()
+                .all(|source| receiver_side.has_output(source.stream_id))
+        {
+            let mut streams = BTreeMap::new();
+            let mut stream_bytes = BTreeMap::new();
+            let mut bytes = 0usize;
+            for source in sources {
+                let moved = receiver_side
+                    .take_output(source.stream_id)
+                    .ok_or_else(|| {
+                        StreamError::Corrupt(format!(
+                            "stream {:016x} completed without reassembled bytes",
+                            source.stream_id
+                        ))
+                    })?;
+                if moved != source.data {
+                    return Err(StreamError::Corrupt(format!(
+                        "stream {:016x} differs from its source",
+                        source.stream_id
+                    )));
+                }
+                bytes = bytes.saturating_add(moved.len());
+                stream_bytes.insert(source.stream_id, moved.len());
+                streams.insert(source.stream_id, moved);
+            }
+
+            let sent = sender_side.stats();
+            let received = receiver_side.stats();
+            let stats = TransferStats {
+                bytes,
+                fragments: sent.fragments,
+                retransmits: sent.retransmits,
+                dropped_corrupt: sent.dropped_corrupt.saturating_add(received.dropped_corrupt),
+                reordered: received.reordered,
+                duplicates: sent.duplicates.saturating_add(received.duplicates),
+                rtt_ms: sent.rtt_ms,
+                cwnd: sent.cwnd,
+                stream_bytes,
+            };
+            return Ok(MuxReport {
+                stats,
+                streams,
+                ticks,
+            });
+        }
+
+        if sender_side.is_stalled(now_ms) {
+            return Err(StreamError::Timeout(format!(
+                "a multiplexed stream stalled after {ticks} tick(s)"
+            )));
+        }
+    }
+
+    Err(StreamError::Timeout(format!(
+        "multiplexed transfer used its {} tick budget",
+        config.max_rounds
+    )))
+}
+
 
 /// Move a byte stream across the overlay and write it to `dest`.
 ///
@@ -752,11 +1712,15 @@ pub fn move_stream(
                         sender.on_ack(*index);
                     }
                 }
+                Frame::Keepalive { .. }
+                | Frame::Close { .. }
+                | Frame::Control { .. } => {}
             }
         }
 
         if sender.is_complete() {
             let reordered = receiver.reordered();
+            let duplicates = receiver.duplicates();
             let reassembled = receiver.finish()?;
             if reassembled != data {
                 return Err(StreamError::Corrupt(
@@ -774,6 +1738,11 @@ pub fn move_stream(
                 fragments: sender.frame_count(),
                 retransmits: sender.retransmits(),
                 reordered,
+                duplicates,
+                cwnd: config.window,
+                dropped_corrupt: 0,
+                rtt_ms: 0,
+                stream_bytes: BTreeMap::new(),
             });
         }
 
@@ -930,28 +1899,71 @@ impl DatagramIo for SimulatedNet {
     }
 }
 
-/// The wire frame. It is private: callers use [`SessionStream`],
-/// [`Reassembler`], and [`move_stream`].
+/// The wire frame. Data and ack frames carry the per-stream fragment fields;
+/// keepalive and close are carrier-level; control carries a JSON payload used by
+/// the UDP mesh handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Frame {
+pub enum Frame {
+    /// A data fragment.
     Data {
+        /// Stream this fragment belongs to.
         stream_id: u64,
+        /// Zero-based fragment index.
         index: u32,
+        /// Declared fragment count for the stream.
         total: u32,
+        /// Fragment payload.
         payload: Vec<u8>,
     },
+    /// An acknowledgement for one fragment.
     Ack {
+        /// Stream the ack belongs to.
         stream_id: u64,
+        /// Acknowledged fragment index.
         index: u32,
+    },
+    /// A keepalive for one stream (or [`CONTROL_STREAM_ID`]).
+    Keepalive {
+        /// Stream the keepalive names.
+        stream_id: u64,
+    },
+    /// A graceful close for one stream.
+    Close {
+        /// Stream to close.
+        stream_id: u64,
+    },
+    /// A control frame carrying a JSON payload.
+    Control {
+        /// Control stream id.
+        stream_id: u64,
+        /// JSON bytes.
+        payload: Vec<u8>,
     },
 }
 
-fn encode_data(stream_id: u64, index: u32, total: u32, payload: &[u8]) -> Vec<u8> {
+/// Encode a data fragment.
+pub fn encode_data(stream_id: u64, index: u32, total: u32, payload: &[u8]) -> Vec<u8> {
     encode_frame(KIND_DATA, stream_id, index, total, payload)
 }
 
-fn encode_ack(stream_id: u64, index: u32, total: u32) -> Vec<u8> {
+/// Encode an acknowledgement.
+pub fn encode_ack(stream_id: u64, index: u32, total: u32) -> Vec<u8> {
     encode_frame(KIND_ACK, stream_id, index, total, &[])
+}
+
+/// Encode a keepalive for `stream_id`.
+pub fn encode_keepalive(stream_id: u64) -> Vec<u8> {
+    encode_frame(KIND_KEEPALIVE, stream_id, 0, 0, &[])
+}
+
+/// Encode a graceful close for `stream_id`.
+pub fn encode_close(stream_id: u64) -> Vec<u8> {
+    encode_frame(KIND_CLOSE, stream_id, 0, 0, &[])
+}
+
+/// Encode a control frame with a JSON payload.
+pub fn encode_control(stream_id: u64, payload: &[u8]) -> Vec<u8> {
+    encode_frame(KIND_CONTROL, stream_id, 0, 0, payload)
 }
 
 fn encode_frame(kind: u8, stream_id: u64, index: u32, total: u32, payload: &[u8]) -> Vec<u8> {
@@ -969,7 +1981,11 @@ fn encode_frame(kind: u8, stream_id: u64, index: u32, total: u32, payload: &[u8]
     out
 }
 
-fn decode_frame(bytes: &[u8], max_payload: usize) -> Result<Frame, StreamError> {
+/// Decode one datagram into a [`Frame`].
+///
+/// `max_payload` bounds the payload (the configured fragment size); a control
+/// frame is additionally bounded by [`MAX_FRAGMENT_BYTES`].
+pub fn decode_frame(bytes: &[u8], max_payload: usize) -> Result<Frame, StreamError> {
     if bytes.len() < FRAME_HEADER_BYTES + HASH_BYTES {
         return Err(corrupt("frame is shorter than its header and hash"));
     }
@@ -1020,14 +2036,13 @@ fn decode_frame(bytes: &[u8], max_payload: usize) -> Result<Frame, StreamError> 
         return Err(corrupt("frame hash does not match its body"));
     }
 
-    if total == 0 || index >= total {
-        return Err(corrupt(format!(
-            "fragment index {index} is outside a {total}-fragment stream"
-        )));
-    }
-
     match kind {
         KIND_DATA => {
+            if total == 0 || index >= total {
+                return Err(corrupt(format!(
+                    "fragment index {index} is outside a {total}-fragment stream"
+                )));
+            }
             if payload_len == 0 {
                 return Err(corrupt("a data frame carries no payload"));
             }
@@ -1039,10 +2054,38 @@ fn decode_frame(bytes: &[u8], max_payload: usize) -> Result<Frame, StreamError> 
             })
         }
         KIND_ACK => {
+            if total == 0 || index >= total {
+                return Err(corrupt(format!(
+                    "ack index {index} is outside a {total}-fragment stream"
+                )));
+            }
             if payload_len != 0 {
                 return Err(corrupt("an ack frame carries a payload"));
             }
             Ok(Frame::Ack { stream_id, index })
+        }
+        KIND_KEEPALIVE => {
+            if index != 0 || total != 0 || payload_len != 0 {
+                return Err(corrupt("a keepalive frame carries no fields or payload"));
+            }
+            Ok(Frame::Keepalive { stream_id })
+        }
+        KIND_CLOSE => {
+            if index != 0 || total != 0 || payload_len != 0 {
+                return Err(corrupt("a close frame carries no fields or payload"));
+            }
+            Ok(Frame::Close { stream_id })
+        }
+        KIND_CONTROL => {
+            if index != 0 || total != 0 || payload_len == 0 {
+                return Err(corrupt(
+                    "a control frame carries a payload and no fragment fields",
+                ));
+            }
+            Ok(Frame::Control {
+                stream_id,
+                payload: bytes[FRAME_HEADER_BYTES..FRAME_HEADER_BYTES + payload_len].to_vec(),
+            })
         }
         other => Err(corrupt(format!("unknown frame kind {other}"))),
     }
@@ -1117,6 +2160,75 @@ mod tests {
                 index: 1
             })
         );
+    }
+
+    #[test]
+    fn golden_frames_match_the_android_vectors() {
+        // Cross-language golden vectors (T-PUB-12). The Android
+        // MeshGoldenVectorTest asserts the SAME literal hex strings, so the
+        // two codecs cannot drift; these bytes are also documented in
+        // docs/android.md ("Golden vectors").
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        // Control hello probe: {"type":"hello"} on stream 0, index 0, total 0
+        // (a control datagram is one packet, not a fragment).
+        let control = encode_control(0, br#"{"type":"hello"}"#);
+        assert_eq!(
+            hex(&control),
+            concat!(
+                "5a4d53540104000000000000000000000000000000000010",
+                "7b2274797065223a2268656c6c6f227d",
+                "bc041328dd95539a50857654152298de",
+            ),
+            "control frame must match the Android golden vector"
+        );
+        let control_body = &control[..control.len() - HASH_BYTES];
+        assert_eq!(
+            hex(&blake3::hash(control_body).as_bytes()[..32]),
+            "bc041328dd95539a50857654152298def6b059055cf6d3a9f3d938498d6da1bb"
+        );
+        assert_eq!(
+            hex(&blake3::hash(&control).as_bytes()[..32]),
+            "daf9fd4230daaf4121737d76f6c0420b1034b7201841ee2f7ef24a81b03e138b"
+        );
+
+        // Small data frame: b"zero" on stream 1, index 0, total 1.
+        let data = encode_data(1, 0, 1, b"zero");
+        assert_eq!(
+            hex(&data),
+            concat!(
+                "5a4d53540100000000000000000100000000000000010004",
+                "7a65726f",
+                "1ac0d5c6e31b77ffccffbb5d3f3e253a",
+            ),
+            "data frame must match the Android golden vector"
+        );
+        let data_body = &data[..data.len() - HASH_BYTES];
+        assert_eq!(
+            hex(&blake3::hash(data_body).as_bytes()[..32]),
+            "1ac0d5c6e31b77ffccffbb5d3f3e253a1c3824f6b7bf9c3524cbb3e286886333"
+        );
+        assert_eq!(
+            hex(&blake3::hash(&data).as_bytes()[..32]),
+            "916f17bb50f85ed08518d13b9895334e560a68fd7e6890ae0a59239e49bb0a58"
+        );
+
+        // Both vectors decode back to their frames.
+        assert!(matches!(
+            decode_frame(&control, MAX_FRAGMENT_BYTES),
+            Ok(Frame::Control { .. })
+        ));
+        assert!(matches!(
+            decode_frame(&data, MAX_FRAGMENT_BYTES),
+            Ok(Frame::Data {
+                stream_id: 1,
+                index: 0,
+                total: 1,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1488,10 +2600,8 @@ mod tests {
         assert_eq!(
             stats,
             TransferStats {
-                bytes: 0,
-                fragments: 0,
-                retransmits: 0,
-                reordered: 0,
+                cwnd: DEFAULT_WINDOW,
+                ..TransferStats::default()
             }
         );
         assert!(dest.is_empty());
@@ -1518,7 +2628,12 @@ mod tests {
             bytes: 42,
             fragments: 2,
             retransmits: 1,
+            dropped_corrupt: 4,
             reordered: 3,
+            duplicates: 5,
+            rtt_ms: 12,
+            cwnd: 6,
+            stream_bytes: BTreeMap::from([(1u64, 42usize)]),
         };
         let json = serde_json::to_string(&stats).expect("stats serialise");
         assert_eq!(
@@ -1556,5 +2671,408 @@ mod tests {
                 "transport must stay carrier-agnostic but names `{needle}`"
             );
         }
+    }
+
+    fn adaptive_config() -> StreamConfig {
+        StreamConfig {
+            fragment_bytes: 64,
+            initial_cwnd: 8,
+            max_cwnd: 32,
+            pacing_fragments: 8,
+            initial_rto_ms: 40,
+            min_rto_ms: 20,
+            max_rto_ms: 500,
+            keepalive_interval_ms: 60_000,
+            idle_timeout_ms: 120_000,
+            ..StreamConfig::default()
+        }
+    }
+
+    #[test]
+    fn adaptive_cwnd_grows_on_ack_and_halves_on_timeout() {
+        let config = StreamConfig {
+            fragment_bytes: 4,
+            initial_cwnd: 2,
+            max_cwnd: 4,
+            pacing_fragments: 8,
+            initial_rto_ms: 100,
+            min_rto_ms: 50,
+            max_rto_ms: 400,
+            ..StreamConfig::default()
+        };
+        let mut sender = AdaptiveSender::new(1, b"0123456789abcdef", &config).expect("sender");
+        assert_eq!(sender.frame_count(), 4);
+        assert_eq!(sender.cwnd(), 2);
+
+        let first = sender.poll_at(0);
+        assert_eq!(first.len(), 2, "the initial cwnd bounds the first flight");
+        assert_eq!(sender.in_flight(), 2);
+
+        assert!(sender.on_ack(0, 10));
+        assert_eq!(sender.cwnd(), 3, "cwnd grows by one on an ack");
+        assert_eq!(sender.rtt_ms(), 10);
+        assert_eq!(sender.rto_ms(), 50, "rto is clamped to the configured minimum");
+
+        let second = sender.poll_at(10);
+        assert_eq!(second.len(), 2, "cwnd 3 allows two more fragments");
+
+        let timeouts = sender.poll_at(60);
+        assert_eq!(timeouts.len(), 2, "every due fragment is retransmitted");
+        assert_eq!(sender.cwnd(), 1, "a timeout halves cwnd to the floor");
+        assert!(sender.rto_ms() >= 100, "a timeout doubles the rto");
+
+        assert!(sender.on_ack(1, 70));
+        assert_eq!(sender.cwnd(), 2, "an ack grows cwnd again");
+        assert!(!sender.is_complete());
+    }
+
+    #[test]
+    fn pacing_limits_frames_per_tick() {
+        let config = StreamConfig {
+            fragment_bytes: 1,
+            initial_cwnd: 32,
+            max_cwnd: 32,
+            pacing_fragments: 3,
+            ..StreamConfig::default()
+        };
+        let source = pattern(20);
+        let mut sender = AdaptiveSender::new(2, &source, &config).expect("sender");
+        let first = sender.poll_at(0);
+        assert_eq!(first.len(), 3, "pacing caps one tick at three fragments");
+        let second = sender.poll_at(0);
+        assert_eq!(second.len(), 3, "the next tick may send another three");
+        assert_eq!(sender.in_flight(), 6);
+    }
+
+    #[test]
+    fn replay_window_rejects_stale_and_suppresses_duplicates() {
+        let config = StreamConfig {
+            fragment_bytes: 1,
+            replay_window: 2,
+            ..StreamConfig::default()
+        };
+        let mut receiver = Reassembler::new(1, 8, &config).expect("reassembler");
+        for index in 0..5u32 {
+            receiver
+                .accept_datagram(&encode_data(1, index, 8, b"x"))
+                .expect("in-order fragment");
+        }
+        assert_eq!(receiver.next_expected(), 5);
+        assert_eq!(receiver.received_fragments(), 5);
+
+        receiver
+            .accept_datagram(&encode_data(1, 0, 8, b"x"))
+            .expect("a very old replay is acked but not appended");
+        assert_eq!(receiver.stale(), 1, "index 0 is outside the window");
+        assert_eq!(receiver.received_fragments(), 5);
+
+        receiver
+            .accept_datagram(&encode_data(1, 4, 8, b"x"))
+            .expect("an in-window duplicate is acked");
+        assert_eq!(receiver.duplicates(), 1);
+        assert_eq!(receiver.stale(), 1);
+    }
+
+    #[test]
+    fn keepalive_idle_and_close_frames_are_emitted() {
+        let config = StreamConfig {
+            keepalive_interval_ms: 100,
+            idle_timeout_ms: 300,
+            ..StreamConfig::default()
+        };
+        let mut mux = StreamMux::new(&config).expect("mux");
+        let first = mux.poll(0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            decode_frame(&first[0], MAX_FRAGMENT_BYTES).expect("keepalive decodes"),
+            Frame::Keepalive {
+                stream_id: CONTROL_STREAM_ID
+            }
+        );
+        assert!(!mux.is_idle(0));
+        assert!(!mux.is_idle(299));
+        assert!(mux.is_idle(300));
+
+        mux.on_datagram(&encode_keepalive(CONTROL_STREAM_ID), 250)
+            .expect("a keepalive is accepted");
+        assert!(!mux.is_idle(300));
+        assert!(mux.is_idle(550));
+
+        let close = mux.close(9);
+        assert_eq!(
+            decode_frame(&close, MAX_FRAGMENT_BYTES).expect("close decodes"),
+            Frame::Close { stream_id: 9 }
+        );
+        assert!(mux.is_closed(9));
+    }
+
+    #[test]
+    fn stream_ids_are_bounded_and_control_is_reserved() {
+        let config = StreamConfig {
+            max_streams: 2,
+            ..StreamConfig::default()
+        };
+        let mut mux = StreamMux::new(&config).expect("mux");
+        assert!(matches!(
+            mux.open_send(CONTROL_STREAM_ID, b"x"),
+            Err(StreamError::Invalid(_))
+        ));
+        mux.open_send(1, b"a").expect("first stream");
+        mux.open_send(2, b"b").expect("second stream");
+        assert!(matches!(
+            mux.open_send(3, b"c"),
+            Err(StreamError::Oversized(_))
+        ));
+        assert!(matches!(
+            mux.open_recv(4, 1),
+            Err(StreamError::Oversized(_))
+        ));
+    }
+
+    #[test]
+    fn adaptive_config_bounds_are_enforced() {
+        let defaults = StreamConfig::default();
+        assert!(matches!(
+            StreamConfig {
+                initial_cwnd: 0,
+                ..defaults
+            }
+            .validate(),
+            Err(StreamError::Invalid(_))
+        ));
+        assert!(matches!(
+            StreamConfig {
+                initial_cwnd: 40,
+                max_cwnd: 30,
+                ..defaults
+            }
+            .validate(),
+            Err(StreamError::Invalid(_))
+        ));
+        assert!(matches!(
+            StreamConfig {
+                max_rto_ms: MAX_RTO_MS + 1,
+                ..defaults
+            }
+            .validate(),
+            Err(StreamError::Oversized(_))
+        ));
+        assert!(matches!(
+            StreamConfig {
+                idle_timeout_ms: 100,
+                keepalive_interval_ms: 500,
+                ..defaults
+            }
+            .validate(),
+            Err(StreamError::Invalid(_))
+        ));
+        assert!(matches!(
+            StreamConfig {
+                replay_window: 0,
+                ..defaults
+            }
+            .validate(),
+            Err(StreamError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn control_keepalive_and_close_frames_round_trip() {
+        let control = b"{\"type\":\"hello\"}";
+        let encoded = encode_control(CONTROL_STREAM_ID, control);
+        assert_eq!(
+            decode_frame(&encoded, MAX_FRAGMENT_BYTES).expect("control decodes"),
+            Frame::Control {
+                stream_id: CONTROL_STREAM_ID,
+                payload: control.to_vec()
+            }
+        );
+        assert_eq!(
+            decode_frame(&encode_keepalive(7), MAX_FRAGMENT_BYTES).expect("keepalive decodes"),
+            Frame::Keepalive { stream_id: 7 }
+        );
+        assert_eq!(
+            decode_frame(&encode_close(8), MAX_FRAGMENT_BYTES).expect("close decodes"),
+            Frame::Close { stream_id: 8 }
+        );
+        let mut bad = encode_keepalive(1);
+        let last_payload = bad.len() - HASH_BYTES - 1;
+        bad[last_payload] ^= 0xff;
+        assert!(matches!(
+            decode_frame(&bad, MAX_FRAGMENT_BYTES),
+            Err(StreamError::Corrupt(_))
+        ));
+    }
+
+    /// A carrier that corrupts the first data fragment it carries.
+    struct MuxCorruptingIo {
+        inner: SimulatedNet,
+        corrupted: bool,
+    }
+
+    impl DatagramIo for MuxCorruptingIo {
+        fn send(&mut self, peer: &PeerId, bytes: &[u8]) -> Result<(), StreamError> {
+            if !self.corrupted && bytes.len() > FRAME_HEADER_BYTES + HASH_BYTES && bytes[5] == KIND_DATA
+            {
+                self.corrupted = true;
+                let mut flipped = bytes.to_vec();
+                let at = flipped.len() - HASH_BYTES - 1;
+                flipped[at] ^= 0xff;
+                return self.inner.send(peer, &flipped);
+            }
+            self.inner.send(peer, bytes)
+        }
+
+        fn recv(&mut self) -> Option<(PeerId, Vec<u8>)> {
+            self.inner.recv()
+        }
+    }
+
+    #[test]
+    fn a_corrupt_fragment_is_dropped_and_retransmitted() {
+        let data = session_jsonl(30);
+        let mut io = MuxCorruptingIo {
+            inner: SimulatedNet::lossless(),
+            corrupted: false,
+        };
+        let report = move_streams(
+            &[MuxSource::new(7, data.clone())],
+            &mut io,
+            &adaptive_config(),
+        )
+        .expect("a dropped corrupt fragment is repaired");
+        assert_eq!(report.streams.get(&7), Some(&data));
+        assert!(report.stats.dropped_corrupt >= 1, "{:?}", report.stats);
+        assert!(report.stats.retransmits > 0, "{:?}", report.stats);
+        assert_eq!(report.stats.bytes, data.len());
+        assert!(io.corrupted);
+    }
+
+    /// A carrier that drops data fragments for one stream until its budget is
+    /// spent, leaving the other streams untouched.
+    struct StreamDroppingIo {
+        inner: SimulatedNet,
+        stream_id: u64,
+        budget: u32,
+        dropped: u32,
+    }
+
+    impl DatagramIo for StreamDroppingIo {
+        fn send(&mut self, peer: &PeerId, bytes: &[u8]) -> Result<(), StreamError> {
+            if bytes.len() > FRAME_HEADER_BYTES + HASH_BYTES && bytes[5] == KIND_DATA {
+                let stream = u64::from_be_bytes(
+                    bytes[6..14]
+                        .try_into()
+                        .expect("the header carries a stream id"),
+                );
+                if stream == self.stream_id && self.dropped < self.budget {
+                    self.dropped += 1;
+                    return Ok(());
+                }
+            }
+            self.inner.send(peer, bytes)
+        }
+
+        fn recv(&mut self) -> Option<(PeerId, Vec<u8>)> {
+            self.inner.recv()
+        }
+    }
+
+    #[test]
+    fn multiplexed_streams_progress_independently_under_loss() {
+        let config = adaptive_config();
+        let session = session_jsonl(20);
+        let control = b"{\"rpc\":\"control\",\"seq\":1}".to_vec();
+        let mut sender = StreamMux::new(&config).expect("sender mux");
+        let mut receiver = StreamMux::new(&config).expect("receiver mux");
+        sender.open_send(1, &session).expect("session stream");
+        sender.open_send(2, &control).expect("control stream");
+
+        let mut io = StreamDroppingIo {
+            inner: SimulatedNet::lossless(),
+            stream_id: 1,
+            budget: 5,
+            dropped: 0,
+        };
+        let peer_a = PeerId::new("a").expect("peer");
+        let peer_b = PeerId::new("b").expect("peer");
+        let mut control_done = None;
+        let mut session_done = None;
+
+        for tick in 0..2_000u32 {
+            let now = u64::from(tick).saturating_mul(config.tick_ms);
+            for frame in sender.poll(now) {
+                io.send(&peer_b, &frame).expect("send");
+            }
+            for frame in receiver.poll(now) {
+                io.send(&peer_a, &frame).expect("send");
+            }
+            while let Some((from, datagram)) = io.recv() {
+                if from == peer_b {
+                    if let Some(ack) = receiver.on_datagram(&datagram, now).expect("receive") {
+                        io.send(&peer_a, &ack).expect("ack");
+                    }
+                } else if from == peer_a {
+                    if let Some(ack) = sender.on_datagram(&datagram, now).expect("receive") {
+                        io.send(&peer_b, &ack).expect("ack");
+                    }
+                }
+            }
+            if receiver.has_output(2) && control_done.is_none() {
+                control_done = Some(tick);
+            }
+            if receiver.has_output(1) && session_done.is_none() {
+                session_done = Some(tick);
+            }
+            if control_done.is_some() && session_done.is_some() {
+                break;
+            }
+        }
+
+        let control_done = control_done.expect("the control stream completes");
+        let session_done = session_done.expect("the session stream completes");
+        assert!(
+            control_done < session_done,
+            "the loss-free control stream finished first ({control_done} < {session_done})"
+        );
+        assert!(io.dropped > 0);
+        assert_eq!(receiver.take_output(1), Some(session));
+        assert_eq!(receiver.take_output(2), Some(control));
+    }
+
+    #[test]
+    fn move_streams_moves_session_and_control_byte_identically() {
+        let session = session_jsonl(60);
+        let control = b"{\"rpc\":\"tick\",\"seq\":42}".to_vec();
+        let mut io = SimulatedNet::lossless()
+            .with_loss_every(5)
+            .with_reorder_every(4, 2)
+            .with_duplicate_every(7);
+        let report = move_streams(
+            &[
+                MuxSource::new(1, session.clone()),
+                MuxSource::new(2, control.clone()),
+            ],
+            &mut io,
+            &adaptive_config(),
+        )
+        .expect("both streams cross");
+
+        assert_eq!(report.streams.len(), 2);
+        assert_eq!(report.streams.get(&1), Some(&session));
+        assert_eq!(report.streams.get(&2), Some(&control));
+        assert_eq!(report.stats.bytes, session.len() + control.len());
+        assert_eq!(
+            report.stats.stream_bytes.get(&1),
+            Some(&session.len())
+        );
+        assert_eq!(
+            report.stats.stream_bytes.get(&2),
+            Some(&control.len())
+        );
+        assert!(report.stats.retransmits > 0, "{:?}", report.stats);
+        assert!(report.stats.reordered > 0, "{:?}", report.stats);
+        assert!(io.dropped() > 0 && io.held() > 0 && io.duplicated() > 0);
+        assert!(report.ticks > 0);
     }
 }

@@ -8,6 +8,7 @@
 pub mod credentials;
 pub mod flows;
 pub mod keychain;
+pub mod machine_key;
 pub mod signin;
 pub mod vault;
 
@@ -19,6 +20,7 @@ pub use flows::{
     request_secret, request_secret_headless, rotation_offer, scan_file, scan_git_history, scan_text,
     AuthMethod, Finding, PromptSurface, SecretPrompt, SignInFlow,
 };
+pub use machine_key::{MachineKey, MACHINE_KEY_BYTES};
 pub use keychain::{
     native_backend_name, EncryptedKeychain, KeychainChoice, OsKeychain,
 };

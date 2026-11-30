@@ -1322,18 +1322,18 @@ prerequisite is missing, and `[-]` means part of the criterion is met.
 - [-] **T-PUB-15** — Docs exist; install to pair to turn has not been completed on a real device.
 - [-] **T-PUB-16** — `docs/security-review.md` F1-F6: two medium findings open (mesh plaintext, Linux/macOS key backends), production keys are external; no open auth-bypass or RCE finding.
 - [-] **T-PUB-17** — Rust budgets are enforced by `bench --check`; Android APK, startup, and prompt budgets are not recorded.
-- [ ] **T-PUB-18** — 61 partial and 40 deferred parity items remain (T-PAR-03).
+- [-] **T-PUB-18** — Decision recorded 2026-11-30 (release owner): the 40 deferred + 1 out-of-scope rows are accepted in `docs/parity-acceptance.md` (owner Ruthvik-Anne, dated, generated from `parity.json`, enforced by `cargo test -p zero-arch --test parity_acceptance`); the 61 partial rows stay open, each named by exactly one M12 follow-up task (T-P12-01..13) or an already-open M4/M10/M11 task. The task stays open until the partial rows are implemented or individually accepted.
 - [X] **T-PUB-19** — `zero-types::ModeGate`, `zero_halcyon::HalcyonGate` (8 tests), `zero_model::OpencodeServeProvider` (11 tests, including typed `finish=error`), `zero doctor --opencode-serve` (6 CLI tests plus 2 ignored live tests against a real `opencode serve` 2.4.1); `docs/opencode-serve.md`.
 - [X] **T-PUB-20** — `cargo check -p zero-cli --lib` compiles; `cargo clippy -p zero-cli -p zero-secrets --all-targets -- -D warnings` is green; `cargo test -p zero-cli` passes 98 lib + 9 + 2 + 5 + 6 integration tests.
-- [ ] **T-PUB-21** — Mutation run 3: 222 mutants, 180 caught, 26 missed, 13 unviable, 3 timeout.
-- [-] **T-PUB-22** — The boundary cases (11/12/13 bytes, nonce+data combinations) now pass in `cargo test -p zero-secrets` (51 tests); the `<`/`<=` mutant kills are confirmed by the T-PUB-21 re-run.
-- [ ] **T-PUB-23** — **blocked** - Previous attempt was cut off by the 5-hour model quota; no daemon turn evidence.
+- [-] **T-PUB-21** — Mutation run 4 (2026-11-30, Windows host, `machine_key`/`credentials`/`vault`, 72 min): 218 mutants, 202 caught, 12 unviable, **4 missed, 0 timeouts**; all 3 run-3 timeouts are gone. 1 missed mutant is the accepted `PROTECT_FLAGS` equivalent (`docs/mutation-testing.md`); the other 3 (`credentials.rs:275`, `machine_key.rs:165`, `machine_key.rs:191`) mutate `#[cfg(unix)]` code that is not compiled on Windows — not equivalent, pending the ubuntu-latest `mutation.yml` run as adjudicator.
+- [X] **T-PUB-22** — The boundary cases pass in `cargo test -p zero-secrets` (57 tests green); run 4 missed no `credentials.rs:255` mutants, so both `<`/`<=` comparison mutants are killed. Evidence: `mutants.out/zero-secrets/mutants.out/missed.txt` (4 entries, none at `credentials.rs:255`).
+- [X] **T-PUB-23** — Daemon runtime complete and verified on both sides. Rust: 17 lib + 2 process + 10 wire + 3 supervisor tests green; `zero-daemon --self-test` prints the whole loopback flow and exits 0; defects B-11/B-12/B-13/B-15 fixed. Cross-language: `ZeroDaemonE2eTest` (real `zero-daemon.exe` + real Kotlin `MeshClient`) passed 2026-11-30 — pair → welcome → queued prompt → digest-bound gated prompt → approval accepted → transcript (2 lines) → usage ledger on disk → share → daemon kill → reconnect → **transcript survives the restart**. Contract reconciliation it surfaced and fixed: the daemon now accepts the app's `mode` delivery field, returns app-decodable approval receipts (`accepted`/`resolved_ms`), and puts a stable `id` on queue items. Evidence: `docs/m11-evidence.md`; CI: `e2e.yml` builds `zero-daemon` and exports `ZERO_DAEMON_BIN` on Linux and Windows.
 - [ ] **T-PUB-24** — **blocked** - Previous attempt was cut off by quota; no E2E result.
 - [ ] **T-PUB-25** — **blocked** - Previous attempt was cut off mid-`bundleRelease`; no signature evidence.
 - [ ] **T-PUB-26** — No device or emulator run.
 - [ ] **T-PUB-27** — F1 is open in `docs/security-review.md`.
 - [ ] **T-PUB-28** — F3 is open and OS sandbox enforcement is unimplemented.
-- [ ] **T-PUB-29** — **blocked** - Live turn is refused with `zero.prv.bad_request` until the Console privacy toggle is enabled.
+- [X] **T-PUB-29** — The Console privacy toggle was enabled by the organisation owner (confirmed 2026-11-30). The pre-opt-in refusal now names the toggle and its exact path (`zero-model/src/opencode_serve.rs::assistant_error` appends "organisation Settings -> Privacy -> 'Allow free endpoints that train on request data'"; asserted by `a_finished_error_message_is_typed_instead_of_an_empty_success`). One real free-model turn is recorded: `big-pickle` answered `Reply with exactly: pong` with `pong`, usage 13,744 input / 4 output tokens, cost 0 — `cargo test -p zero-cli --test opencode_serve_live -- --ignored` against a real `opencode serve` 2.4.1: `2 passed; 0 failed` in 27.92 s. Evidence: `docs/opencode-serve.md` (Live verification 2026-11-30).
 - [ ] **T-PUB-30** — Production keys and store inputs are not supplied.
 - **Mutation gate** — Run 3 on `machine_key`, `credentials`, and `vault` fails the zero-missed policy.
 
@@ -1341,14 +1341,19 @@ prerequisite is missing, and `[-]` means part of the criterion is met.
 
 - [X] **B-01** (fixed) — `zero-cli` did not compile: `render_daemon_start_command` ended with `Ok(...);`, so the function returned `()`. Evidence: fixed by removing the semicolon; `cargo test -p zero-cli` and clippy `-D warnings` are green (98 + 22 tests). Fix: T-PUB-20.
 - [X] **B-02** (fixed) — The new `zero-secrets` test asserted `Corrupt` for an 11-byte ciphertext, but the 12-byte nonce is prepended first, so the AEAD path returns `TamperDetected`; the wrong expectation left the `<`/`<=` mutants alive. Evidence: the test now covers the empty-nonce cases that hit the boundary directly; `cargo test -p zero-secrets` is 51 passed, 0 failed. Fix: T-PUB-22.
-- [ ] **B-03** (medium) — Mutation run 3 fails the gate with 26 missed and 3 timeout survivors across redaction, lock, permission, DPAPI, and vault code. Evidence: `mutants.out/zero-secrets/mutants.out/missed.txt` and `timeout.txt`; footer `222 mutants tested: 26 missed, 180 caught, 13 unviable, 3 timeouts`. Fix: T-PUB-21.
+- [ ] **B-03** (medium) — Mutation run 4 on `machine_key`, `credentials`, and `vault` is down to 4 missed from 26 (+0 timeouts from 3). 1 missed is the accepted `PROTECT_FLAGS` equivalent; 3 are `#[cfg(unix)]` code unobservable on the Windows host and must be killed by the ubuntu-latest `mutation.yml` run (the Linux suite asserts owner-only permissions directly). Evidence: `mutants.out/zero-secrets/mutants.out/{missed.txt,outcomes.json}`; `docs/mutation-testing.md`. Fix: T-PUB-21.
 - [ ] **B-04** (blocker) — The daemon runtime, cross-language E2E, and release-signing attempts were terminated by the OpenCode Go 5-hour limit; no result was produced. Evidence: subagent sessions ended with "5 hour usage limit reached"; `bundleRelease` and `:core:test` were left running. Fix: T-PUB-23, T-PUB-24, T-PUB-25.
 - [ ] **B-05** (high) — Mesh payloads are plaintext UDP (F1): prompts and transcripts are readable on the LAN. Evidence: `docs/security-review.md` F1. Fix: T-PUB-27.
 - [ ] **B-06** (medium) — Linux TPM/systemd-creds and macOS Keychain backends are missing (F3); only DPAPI and the encrypted-file fallback exist. Evidence: `docs/security-review.md` F3; `crates/zero-secrets/src/machine_key.rs`. Fix: T-PUB-28.
 - [ ] **B-07** (medium) — No OS-enforced sandbox; only the policy and seam exist. Evidence: `docs/security-review.md`; T-PUB-07 re-evaluation. Fix: T-PUB-28.
-- [ ] **B-08** (medium) — Free-model turns fail closed until the organisation enables the Console privacy toggle; the refusal is typed but the toggle path is not in the docs or doctor text. Evidence: live `opencode serve` 2.4.1 returned `zero.prv.bad_request: ... Free models may train on request data`. Fix: T-PUB-29.
+- [X] **B-08** (medium, fixed 2026-11-30) — Free-model turns failed closed until the organisation enabled the Console privacy toggle; the refusal was typed but the toggle path was missing from the docs and doctor text. Evidence: live `opencode serve` 2.4.1 refusal `zero.prv.bad_request: ... Free models may train on request data`. Fixed: the toggle is now enabled (owner action), `assistant_error` names the exact Console path, and `docs/opencode-serve.md` records both the pre-opt-in refusal and the post-opt-in successful live turn. Fix: T-PUB-29.
 - [X] **B-09** (low, fixed) — The store-readiness row in this file contained literal tab/newline escapes from a scripted edit, corrupting the `terms.md` and `release-checklist.md` names. Evidence: the row rendered as a tab before `erms.md` and a line break before `elease-checklist.md`. Fix: corrected in this update.
-- [ ] **B-10** (info) — The Android APK is debug-only and was never installed; the release bundle and signature are unverified. Evidence: `assembleDebug` only; `bundleRelease` was cut off. Fix: T-PUB-25, T-PUB-26.
+- [ ] **B-10** (info) — The Android APK is debug-only and was never installed; the release bundle and signature are unverified. Evidence: `assembleDebug` only; `bundleRelease` was cut off. Fix: T-PUB-25, T-PUB-26. Still open; Android phase is deliberately last per the release owner's instruction.
+- [X] **B-11** (fixed 2026-11-30) — The `zero-daemon` test target did not compile: `wait_until` in `tests/daemon_process.rs` declared `probe: impl FnMut()` without `mut`, so calling `probe()` was E0596; the whole four-crate test invocation aborted at build time, masking every test result. Evidence: `error[E0596]` at `daemon_process.rs:25`; fixed with `mut probe`; `cargo test -p zero-daemon` now runs 31 tests.
+- [X] **B-12** (high, fixed 2026-11-30) — `DaemonMeshHandler::run_turn` required the session file to exist (`read_session_lines` returned `NotFound`), so the **first prompt to any new session always failed** — the daemon could not serve its primary purpose. The bug was masked by B-11: the test that covers it (`a_prompt_runs_one_real_turn_and_records_usage`) never ran, and the `--self-test` failure (`prompt failed: mesh not found: cannot stat session 'self-test.jsonl'`) was the first honest signal. Fixed by tolerating a missing session file in `run_turn` (empty history). Evidence: self-test output `prompt -> {...}` and `self-test complete`; `target\debug\zero-daemon.exe --self-test` exits 0.
+- [X] **B-13** (low, fixed 2026-11-30) — `share_writes_a_bounded_artifact_and_refuses_traversal` asserted 31 bytes for the 29-byte artifact `"artifact bytes over the mesh\n"`; the handler and self-test agreed on 29. The test had never run to completion (B-11).
+- [X] **B-14** (low, fixed 2026-11-30) — `the_pairing_json_fixture_carries_the_qr_fields` held a 62-character `peer_id` literal (31 `"ab"` pairs) where the Kotlin twin fixture and `FIXTURE_PEER_ID` (`"ab".repeat(32)`) are 64 — another scripted-edit corruption in the family of B-09. The test failed as soon as the bin target was tested. Fixed to the 64-char Kotlin value.
+- [X] **B-15** (low, fixed 2026-11-30) — `cargo clippy -p zero-daemon --all-targets -- -D warnings` failed with `large_enum_variant`: the new `ProviderChoice::OpencodeServe` variant dwarfed `Scripted`. Fixed by boxing the variant (`OpencodeServe(Box<OpencodeServeOptions>)`). The daemon provider code had never been clippy-gated.
 
 ### External blockers
 
@@ -1362,6 +1367,112 @@ prerequisite is missing, and `[-]` means part of the criterion is met.
   or CI runners).
 - The roughly 1,200 old-project deletions in the worktree are not part of this
   branch and must not be committed.
+
+## M12 — Parity follow-ups (opened 2026-11-30)
+
+The 2026-11-30 parity decision (T-PUB-18): the 41 deferred/out-of-scope rows
+are accepted by the release owner in `docs/parity-acceptance.md` (enforced by
+`cargo test -p zero-arch --test parity_acceptance`); the 61 partial rows stay
+open and every one is named by exactly one follow-up task below or by an
+already-open M4/M10/M11 task. Closing a task here means updating
+`crates/zero-arch/data/parity.json` (then `cargo run -p xtask -- parity-doc
+--write`) in the same change.
+
+- **T-P12-01 Register the product surface actions.** Wire the library features
+  that exist but are not reachable from any surface: `zero attach`, the
+  `--follow-up` heartbeat delivery, `rlm_heartbeat` tool, `zero schedule add`,
+  `auth list`, an interrupt/cancel action, and session rename. **Refs:**
+  PUB-12, PAR-03. **Parity rows:** p1-agent-runtime-01,
+  p1-long-running-and-background-work-01/02/03, p8-providers-and-auth-05,
+  p8-other-parity-items-02, p8-cli-surface-to-match-03, p8-sessions-01 (rename).
+  **Done:** every named action is invocable from the palette and the CLI, with
+  a test that fails when the registration is removed.
+- **T-P12-02 Permit-gated extension dispatch.** Wire MCP, extension, and
+  subagent calls through the central policy evaluator; add per-tool
+  allow/ask/deny rules with user/project scopes; ship the skill-package loader
+  and the `McpIntegration` enable-by-login API. **Refs:** POL-03, TRU-04,
+  MCP-18. **Parity rows:** p2-claude-code-parity-research-and-plan-04,
+  p8-permissions-01, p8-permissions-02, p8-extensibility-01,
+  p1-customization-03. **Done:** a bypass suite proves each dispatch path
+  fails closed without a permit.
+- **T-P12-03 Subagent runtime surface.** `rlm()` spawn returning a handle,
+  live `list_subagents`/`delete_subagent`, a registry that survives a kernel
+  restart, `agent_message` result delivery, named build/plan agents with a
+  composer switch, and per-agent rule sets. **Refs:** SES-08, KRN-05, POL-11.
+  **Parity rows:** p1-core-model-03, p1-core-model-04,
+  p2-rlm-runtime-findings-rlm-md-rlm-runtime-md-04, p8-agents-and-modes-01,
+  p8-agents-and-modes-04. **Done:** a spawned subagent is listed, cancelled,
+  and delivers its result to the parent; its permits never exceed the parent's.
+- **T-P12-04 Provider adapter breadth.** Codex/Claude/Copilot subscription
+  adapters, an Anthropic-messages adapter, custom headers, per-model override
+  maps, a models.dev refresh pipeline, the `/models` flow, per-model variants
+  and reasoning-effort settings, and the Go-format usage plan.
+  **Refs:** PRV-01..PRV-10. **Parity rows:** p1-providers-and-models-01/02/
+  04/05/07, p8-providers-and-auth-01/04. **Done:** each named adapter passes
+  the conformance suite over recorded fixtures.
+- **T-P12-05 Weaker-model behaviour contract.** Encode instruction precedence,
+  evidence-before-completion, approach-change-after-failure, configured
+  quality gates, and the unchanged-workspace no-rerun rule as one enforced
+  contract. **Refs:** HAL-05, AUT-04, POL-07. **Parity rows:**
+  p2-claude-code-parity-research-and-plan-06,
+  p1-long-running-and-background-work-05. **Done:** a scripted fixture fails
+  when each rule is removed.
+- **T-P12-06 Session operations.** Distinct clone, git-backed workspace
+  rollback, revert, share, and multi-session tabs. **Refs:** SES-02, EDT-09,
+  TEL-01. **Parity rows:** p1-sessions-and-context-01,
+  p1-safety-and-observability-02, p8-sessions-01 (revert/share), 03, 04.
+  **Done:** each operation has a round-trip test.
+- **T-P12-07 TUI surface completeness.** Subagent tray, the three distinct
+  empty states with per-provider failure isolation, typed-input preservation
+  across async refresh, HTML theme export, terminal title and notifications,
+  and path autocomplete. **Refs:** TUI-05..TUI-14, ACT-03. **Parity rows:**
+  p1-interfaces-01, p2-claude-code-parity-research-and-plan-02/03,
+  p1-customization-05, p8-configuration-02, p8-other-parity-items-01.
+  **Done:** golden frames and scripted input tests cover each state.
+- **T-P12-08 Output modes and headless run.** Print, JSON, RPC, and ACP modes;
+  a one-shot headless run mode; a `pair`-style browser link that drives a local
+  session. **Refs:** ACT-16, SES-12, PUB-01. **Parity rows:** p1-interfaces-02,
+  p8-programmatic-access-03, p8-interfaces-02. **Done:** each mode drives a
+  scripted turn in CI without a terminal.
+- **T-P12-09 Supervisor streaming and attach cache.** Stream opaque snapshot
+  chunks to attached clients, the saved-session catalog subprocess, and a
+  file-backed transcript cache above 4 MiB. **Refs:** SES-07, SES-08.
+  **Parity rows:** p2-daemon-architecture-findings-daemon-md-05,
+  p1-agent-runtime-02, p1-agent-runtime-07. **Done:** an attach over a >4 MiB
+  transcript streams chunks with flat memory.
+- **T-P12-10 Measurement breadth.** Transcript analyser for tool use and
+  context growth, a CPU profiler, and fanout/serialization/throughput/RSS/
+  50-worker stress budgets. **Refs:** TST-04, OBS-01. **Parity rows:**
+  p2-measurement-tooling-as-research-01/02,
+  p2-daemon-architecture-findings-daemon-md-08. **Done:** baselines recorded
+  and enforced by `bench --check`.
+- **T-P12-11 Audit and review-rule hardening.** A loop auditor over agent
+  behaviour, a review rule against incidental/duplicate/label-restating
+  assertions, and a vulnerability-report template that forbids real keys.
+  **Refs:** TRU-02, TST-07, SR-02. **Parity rows:** p1-safety-and-observability-03,
+  p2-code-review-rules-cursor-bugbot-md-06, p2-security-policy-old-security-md-03.
+  **Done:** a fixture fails each rule when the check is removed.
+- **T-P12-12 Config typing and model-data provenance.** Typed config sections
+  (model/provider/agent/MCP/plugin/command/permission), a JSON/JSONC typed
+  loader; verified third-party harness results marked separately from provider
+  self-reports, the research source set recorded, and the five-tier research
+  table. **Refs:** FND-04, MDL-01, MDL-08. **Parity rows:** p8-configuration-01,
+  p2-model-classification-research-04/05/06. **Done:** the typed loader rejects
+  unknown sections; provenance fields are populated and validated.
+- **T-P12-13 Docs breadth and parity metadata.** Terminal-specific setup pages
+  (tmux, Termux, Kitty, iTerm2, Ghostty, WezTerm, VS Code, Windows Terminal);
+  preserve the original audit labels as data; reassess
+  `p2-rlm-runtime-findings-rlm-md-rlm-runtime-md-03` (obsolete TS-host
+  architecture) for out-of-scope. **Refs:** PAR-03, PAR-04, DEL-12.
+  **Parity rows:** p1-interfaces-05, p2-claude-code-parity-research-and-plan-01,
+  p2-rlm-runtime-findings-rlm-md-rlm-runtime-md-03. **Done:** every command
+  block in the new pages runs in the docs CI job; parity.json updated with
+  reasons.
+
+Covered by already-open tasks instead of a new one: p1-core-model-01 and
+p2-rlm-runtime-findings-rlm-md-rlm-runtime-md-01 (T-TOOL-07, T-KRN-02,
+T-KRN-05); p8-interfaces-01 and p8-cli-surface-to-match-02 (T-INST-02/03);
+p8-interfaces-03 (T-PUB-03/T-PUB-26); p8-providers-and-auth-03 (T-PRV-05).
 
 ## Coverage checks
 

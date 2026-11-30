@@ -101,6 +101,17 @@ impl KeyPair {
         Ok(Self { signing, device_id })
     }
 
+    /// Reconstruct a device or owner key pair from a 32-byte Ed25519 seed.
+    ///
+    /// This is for a key persisted by the caller (for example the mesh daemon's
+    /// owner key file). It performs no entropy collection; protect the seed like
+    /// any private key.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let signing = SigningKey::from_bytes(seed);
+        let device_id = derived_device_id(&signing.verifying_key());
+        Self { signing, device_id }
+    }
+
     /// The hex blake3 hash of this key's public bytes.
     pub fn device_id(&self) -> &str {
         &self.device_id
@@ -1467,5 +1478,21 @@ mod tests {
             ErrorCode::LimitExceeded
         );
         assert!(issue_token(&owner, MAX_TOKEN_TTL_MS, NOW).is_ok());
+    }
+
+    #[test]
+    fn a_seeded_key_reproduces_the_same_identity() {
+        let seed = [7u8; 32];
+        let first = KeyPair::from_seed(&seed);
+        let second = KeyPair::from_seed(&seed);
+        assert_eq!(first.device_id(), second.device_id());
+        assert_eq!(first.public_key_b64(), second.public_key_b64());
+
+        let message = b"persisted owner key";
+        let signature = first.sign(message);
+        second
+            .verify(message, &signature)
+            .expect("the same seed signs and verifies");
+        assert_ne!(first.device_id(), KeyPair::generate().expect("key").device_id());
     }
 }

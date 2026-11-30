@@ -98,3 +98,8 @@ zip = { version = "9.7.3", default-features = false, features = ["deflate-flate2
 # features (`rayon`, `chrono-clock`) are off because the reader extracts pages
 # sequentially and never needs timestamps.
 lopdf = { version = "0.47", default-features = false }
+
+# cargo-mutants: smaller builds, less temporary space (see .cargo/mutants.toml).
+[profile.mutants]
+inherits = "test"
+debug = "none"

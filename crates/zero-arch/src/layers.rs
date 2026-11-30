@@ -74,7 +74,16 @@ pub const LAYERS: &[Layer] = &[
     Layer {
         name: "zero-daemon",
         level: 5,
-        may_depend_on: &["zero-types", "zero-store", "zero-agent", "zero-policy", "zero-sched"],
+        may_depend_on: &[
+            "zero-types",
+            "zero-store",
+            "zero-agent",
+            "zero-policy",
+            "zero-sched",
+            "zero-model",
+            "zero-halcyon",
+            "zero-mesh",
+        ],
     },
     Layer {
         name: "zero-doctor",
@@ -95,6 +104,8 @@ pub const LAYERS: &[Layer] = &[
             "zero-actions",
             "zero-policy",
             "zero-fs",
+            "zero-secrets",
+            "zero-halcyon",
         ],
     },
 ];

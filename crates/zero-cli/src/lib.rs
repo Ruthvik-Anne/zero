@@ -24,11 +24,11 @@ pub use bootstrap::{
     MAX_URL_BYTES, PLACEHOLDER_MANIFEST_VERSION, PLACEHOLDER_SHA256,
 };
 pub use packaging::{
-    artifact_name, embedded_public_key, executable_name, load_signed, save_signed,
-    sbom_from_cargo_lock, sign_manifest, verify_embedded, verify_sbom, verify_signed, Artifact,
-    PackagingError, PackagingErrorKind, ReleaseManifest, SbomComponent, SignedRelease, CHANNELS,
-    EMBEDDED_KEY_B64, LICENCE_UNKNOWN, MANIFEST_SCHEMA_VERSION, MAX_ARTIFACTS, MAX_FIELD_BYTES,
-    MAX_MANIFEST_BYTES, MAX_SBOM_COMPONENTS, SUPPORTED_TARGETS,
+    artifact_name, assert_release_key_configured, embedded_public_key, executable_name, load_signed,
+    save_signed, sbom_from_cargo_lock, sign_manifest, verify_embedded, verify_sbom, verify_signed,
+    Artifact, PackagingError, PackagingErrorKind, ReleaseManifest, SbomComponent, SignedRelease,
+    CHANNELS, LICENCE_UNKNOWN, MANIFEST_SCHEMA_VERSION, MAX_ARTIFACTS, MAX_FIELD_BYTES,
+    MAX_MANIFEST_BYTES, MAX_SBOM_COMPONENTS, RELEASE_PUBKEY_ENV, SUPPORTED_TARGETS,
 };
 pub use service::{
     default_unit_path, lifecycle, manage, platform_for_current_os, platform_for_os, render_unit,

@@ -7,8 +7,9 @@ membership state), T-MESH-03 (authenticated LAN discovery), T-MESH-04
 (ciphertext-only relay), T-MESH-06 (one-action offer, QR and short-code join
 UX), T-MESH-07 (reliable session stream over datagrams, prototype), T-MESH-08
 (delegate quorum, revocation propagation, partition refusal), and T-MESH-09
-(presence and cost). The real overlay carrier, the mDNS socket, and the UDP/TCP
-traversal carriers remain later tasks.
+(presence and cost). T-MESH-07 also has a loopback-first UDP endpoint and
+`zero-meshd` for the Android client. The real overlay carrier, the mDNS socket,
+and the UDP/TCP traversal carriers remain later tasks.
 
 | Slice | Module | State |
 |---|---|---|
@@ -18,7 +19,8 @@ traversal carriers remain later tasks.
 | T-MESH-04 traversal | `src/traversal.rs` | implemented |
 | T-MESH-05 relay | `src/relay.rs` | implemented |
 | T-MESH-06 join UX (QR and short code) | `src/join_ux.rs` | implemented |
-| T-MESH-07 session stream over datagrams | `src/transport.rs` | prototype |
+| T-MESH-07 reliable stream over datagrams | `src/transport.rs` | prototype (hardened) |
+| T-MESH-07 UDP mesh endpoint for the Android client | `src/mesh_endpoint.rs`, `src/bin/zero-meshd.rs` | prototype |
 | T-MESH-08 quorum, revocation, partition | `src/partition.rs` | implemented |
 | T-MESH-09 presence and cost | `src/presence.rs` | implemented |
 
@@ -57,10 +59,16 @@ crate root as `TraversalEndpoint`, because the relay test helper owns the
 `plan`, `attempt`, and the `MAX_*`/`TCP_FALLBACK_PORT`/`RENDEZVOUS_REQUIRED`
 constants. The transport surface is `DatagramIo`, `PeerId`, `StreamConfig`,
 `StreamError`, `TransferStats`, `SessionStream`, `Reassembler`, `SimulatedNet`,
-`move_stream`, and the transport
+`StreamMux`, `AdaptiveSender`, `MuxSource`, `MuxReport`, `move_stream`,
+`move_streams`, `Frame`, `encode_data`, `encode_ack`, `encode_keepalive`,
+`encode_close`, `encode_control`, `decode_frame`, and the transport
 `MAX_*`/`DEFAULT_*`/`PROTOCOL_VERSION`/`FRAME_MAGIC`/`HASH_BYTES` constants.
-Transport is an in-process prototype: no socket is opened, and the real overlay
-supplies `DatagramIo`.
+Transport is an in-process prototype for the simulated carrier; the real
+loopback UDP carrier is the `mesh_endpoint` surface: `UdpCarrier`, `MeshServer`,
+`MeshServerConfig`, `MeshClient`, `MeshClientConfig`, `MeshHandler`,
+`FileMeshHandler`, `MeshControl`, `MeshOffer`, `MeshPeer`, `RpcRequest`,
+`RpcResponse`, `RpcError`, `MeshError`, and the `MESH_PROTOCOL`/`MAX_*`
+constants. `zero-meshd` is the daemon binary.
 
 ## Device identity (MESH-08)
 
@@ -1278,24 +1286,26 @@ reliable, ordered delivery rather than IP routing.
 
 | Value | Meaning |
 |---|---|
-| `DatagramIo` | The only carrier seam: `send(peer, bytes)` and `recv() -> Option<(peer, bytes)>`. A WireGuard-style userspace overlay supplies it. |
+| `DatagramIo` | The carrier seam: `send(peer, bytes)` and `recv() -> Option<(peer, bytes)>`. A WireGuard-style overlay or `UdpCarrier` supplies it. |
 | `PeerId` | An opaque peer label, not a socket address. |
-| `StreamConfig` | Fragment size, send window, reassembly slots, stream/fragment ceilings, retransmission budget, round budget, and retransmit wait. |
-| `SessionStream` | Sender: fragments the source, chooses in-flight frames, applies acks, and retransmits. |
-| `Reassembler` | Receiver: validates frames, suppresses duplicates, buffers out-of-order fragments, returns acks, and yields the contiguous prefix. |
-| `move_stream` | The prototype driver: source `Read` in, `DatagramIo` through, `Write` out, `TransferStats` back. |
-| `SimulatedNet` | In-memory carrier with deterministic loss, reordering, and duplication. |
+| `StreamConfig` | Fragment size, legacy window, reassembly slots, stream/fragment ceilings, retransmission budget, round/tick budget, adaptive cwnd/RTO/pacing, replay window, keepalive, and idle timeout. |
+| `SessionStream` | Legacy strict single-stream sender: fixed window, acks, round-based retransmission. |
+| `AdaptiveSender` | Per-stream sender with EWMA RTT, adaptive RTO, cwnd growth/halving, and per-tick pacing. |
+| `Reassembler` | Receiver: validates frames, applies the bounded replay window, suppresses duplicates, buffers out-of-order fragments, returns acks, and yields the contiguous prefix. |
+| `StreamMux` | Multiplexed endpoint: one `AdaptiveSender` and `Reassembler` per stream id, corrupt-frame counting, keepalive/idle/close handling. |
+| `move_stream` | Legacy strict prototype driver for one stream. |
+| `move_streams` | Multiplexed prototype driver: several sources in, one carrier, reassembled streams out. |
+| `SimulatedNet` | In-memory carrier with deterministic loss, reordering, duplication, and corruption hooks. |
 | `StreamError` | `Corrupt`, `Oversized`, `Timeout`, `Invalid`, or `Io`. |
 
-`StreamConfig::default()` uses 512-byte fragments, a window of 8 unacknowledged
-fragments, 32 reassembly slots, a 4 MiB stream ceiling, at most 16 384
-fragments, 8 retransmissions per fragment, and a 10 000-round budget. Every
-value is validated before a stream starts; a zero or nonsensical value is
-`StreamError::Invalid` and a value above a ceiling is `StreamError::Oversized`.
-`SessionStream` keeps at most a window of fragments in flight and a
-retransmission never consumes another slot. `Reassembler` accepts at most
-`max_buffered` out-of-order fragments and never lets the reassembled bytes
-exceed `max_stream_bytes`.
+`StreamConfig::default()` uses 512-byte fragments, a legacy window of 8
+unacknowledged fragments, 32 reassembly slots, a 4 MiB stream ceiling, at most
+16 384 fragments, 8 retransmissions per fragment, a 10 000-round budget, an
+initial cwnd of 8 (max 32), 4 paced frames per tick, a 200 ms initial RTO
+(20–5000 ms clamp), a 1024-fragment replay window, a 5-second keepalive, and a
+30-second idle timeout. Every value is validated before a stream starts; a zero
+or nonsensical value is `StreamError::Invalid` and a value above a ceiling is
+`StreamError::Oversized`.
 
 ### Wire format
 
@@ -1303,74 +1313,250 @@ Every datagram is a fixed header, the payload, and a truncated blake3 hash, all
 integers big-endian:
 
 ```text
-magic "ZMST" (4) | version (1) | kind (1) | stream id (8) |
-fragment index (4) | total fragments (4) | payload length (2) |
+magic "ZMST" (4) | version 1 (1) | kind (1) | stream_id u64 |
+fragment_index u32 | total_fragments u32 | payload_len u16 |
 payload | blake3 body hash (16)
 ```
 
-Kind `0` is a data fragment and kind `1` is an acknowledgement (no payload).
+| Kind | Name | Payload |
+|---|---|---|
+| `0` | data | one fragment; `fragment_index < total_fragments` |
+| `1` | ack | none; acknowledges one fragment |
+| `2` | keepalive | none; `stream_id` may be `0` |
+| `3` | close | none; graceful retirement of one stream |
+| `4` | control | JSON handshake frame (`mesh_endpoint`) |
+
 The hash covers the header and payload, so a flipped byte is rejected before it
 can enter the reassembly buffer. `PROTOCOL_VERSION` is 1; there is no version
-negotiation yet.
+negotiation yet. Stream id `0` is reserved for carrier-wide control/keepalive
+frames; a data stream may not use it.
 
 ### Reliability
 
-- **Fragmentation and reassembly.** The source is split into
-  `fragment_bytes` payloads and every data frame names its index and the total
-  fragment count. The receiver writes only the contiguous prefix; an
-  out-of-order fragment waits in the bounded buffer and is drained when the gap
-  closes.
+- **Fragmentation, multiplexing, and reassembly.** The source is split into
+  `fragment_bytes` payloads. `StreamMux` keeps a separate sender and reassembler
+  per stream id, bounded by `max_streams` (256 maximum), so a lost fragment
+  blocks only that stream's contiguous prefix. A data frame for an unknown
+  stream opens a receiver only while the bound allows it; otherwise it is
+  dropped and counted.
 - **Acks and retransmission.** `Reassembler` acks every accepted fragment,
   including a duplicate, so a lost ack is repaired by the sender's retransmit.
-  `SessionStream` resends an unacknowledged fragment after
-  `retransmit_after_rounds`, up to `max_retransmits`, then reports
-  `StreamError::Timeout` when no progress is possible. The whole stream also has
-  `max_rounds`.
-- **Duplicates and reordering.** A fragment below the expected index, or one
-  already buffered, is acked again and not appended. A fragment above the
-  expected index counts once as reordered and occupies a buffer slot.
-- **Corruption and bounds.** A bad magic, version, kind, length, index, or hash
-  is `StreamError::Corrupt`; an oversized fragment, buffer, stream, or
-  configuration is `StreamError::Oversized`. `move_stream` compares the
-  reassembled bytes with the source and writes nothing unless they are identical.
+  `AdaptiveSender` resends an unacknowledged fragment when its RTO expires, up
+  to `max_retransmits`, then reports `StreamError::Timeout` when no progress is
+  possible. The whole transfer also has `max_rounds`/ticks.
+- **Congestion and RTT.** An ack sample updates an EWMA smoothed RTT and RTT
+  variance; the RTO is `srtt + 4·rttvar` clamped to
+  `min_rto_ms..=max_rto_ms`. The congestion window starts at `initial_cwnd`,
+  grows by one per acknowledged fragment up to `max_cwnd`, and halves (floor
+  `MIN_CWND`) on a timeout while the RTO doubles. `poll_at` emits at most
+  `pacing_fragments` frames per tick. Time is an injected `now_ms`; the module
+  never sleeps or reads a clock.
+- **Duplicates and replay.** A fragment below the expected index but inside the
+  per-stream replay window is acked again and suppressed. A fragment older than
+  the window is counted stale and refused rather than buffered. A buffered
+  duplicate is suppressed. Out-of-order unique fragments are buffered within
+  `max_buffered` and drained when the gap closes.
+- **Corruption.** The hardened mux drops a datagram with a bad magic, version,
+  kind, length, index, or hash and increments `TransferStats::dropped_corrupt`;
+  retransmission repairs it. `StreamError::Corrupt` remains for unrecoverable
+  input: a reassembled stream that differs from its source, or an impossible
+  configuration/API value. The legacy `move_stream` driver is deliberately
+  strict so its original evidence test stays meaningful.
+- **Keepalive, idle, and close.** A mux emits a kind-2 keepalive on its
+  configured interval, tracks the last inbound datagram, reports `is_idle` after
+  `idle_timeout_ms`, and a kind-3 close retires local stream state.
+- **Telemetry.** `TransferStats` reports `bytes`, `fragments`, `retransmits`,
+  `dropped_corrupt`, `reordered`, `duplicates`, `rtt_ms`, `cwnd`, and
+  per-stream `stream_bytes`.
 
 ### Tests
 
-`transport::tests` has 16 tests, listed under [Test evidence](#test-evidence).
-The Done criterion is `a_session_jsonl_stream_moves_byte_identically`: 160
-representative session events cross a carrier that drops every fifth datagram,
-holds every fourth for two receive ticks, and duplicates every seventh, and the
-receiver writes the exact source bytes, which still parse as 160 JSON lines.
-The other tests cover loss and retransmission, reordering, duplicate
-suppression, corruption, oversized streams and buffers, the send-window bound, a
-stalled stream's timeout, an empty stream, frame round-trips, peer/config/stats
-serde, and a source scan that proves the module names no socket and no clock.
+`transport::tests` has 26 tests. The original Done criterion,
+`a_session_jsonl_stream_moves_byte_identically`, is unchanged: 160 session
+events cross a carrier that drops every fifth datagram, holds every fourth, and
+duplicates every seventh, and the receiver writes the exact source bytes.
+`move_streams_moves_session_and_control_byte_identically` does the same for a
+session journal plus a control stream over one carrier.
+`multiplexed_streams_progress_independently_under_loss` shows the control stream
+completing while the session stream is still repairing targeted loss. The other
+tests cover adaptive cwnd/RTO, pacing, replay/stale/duplicate handling,
+keepalive/idle/close, stream-id and config bounds, corrupt-fragment drop and
+retransmit, frame round-trips, legacy loss/reorder/duplicate/timeout evidence,
+serde, and a source scan that proves the stream module names no socket or clock.
+
+## UDP mesh endpoint for Android (T-MESH-07)
+
+`src/mesh_endpoint.rs` is the real loopback-first UDP endpoint used by
+`zero-meshd`. It keeps the transport seam and the ZMST framing, adds kind `4`
+control frames and a JSON RPC surface, and opens a `std::net::UdpSocket` only in
+this module.
+
+### Carrier
+
+`UdpCarrier::bind(addr, allow_non_loopback)` refuses a non-loopback address
+unless the caller explicitly opts in (`--lan` in `zero-meshd`). The socket is
+non-blocking; `recv_timeout` switches to a bounded blocking read for clients and
+tests. Routes map a `PeerId` to a `SocketAddr`, so the stream layer still sees
+opaque peer labels. Test knobs deterministically drop, duplicate, reorder, or
+corrupt datagrams; production uses none of them.
+
+### Handshake
+
+After the UDP bind the client sends one kind-4 control frame:
+
+```json
+{"type":"hello","device_id":"<64 hex>","device_pubkey":"<base64>",
+ "join_token":{"id":"<32 hex>","secret_b64":"<base64>"},
+ "nonce":"<hex>","protocol":1}
+```
+
+The server checks `protocol`, recomputes the device id from the public key,
+checks the single-use join token against its configured signed `JoinToken`, and
+calls `Membership::join`. A valid first use records a **pending** request and
+answers:
+
+```json
+{"type":"denied","code":"denied",
+ "reason":"device `<id>` is pending owner approval on the host",
+ "nonce":"<client nonce>","protocol":1,
+ "device_id":"<host id>","device_pubkey":"<base64>"}
+```
+
+The owner then approves (`MeshServer::approve`); a reconnect is welcomed:
+
+```json
+{"type":"welcome","device_id":"<host id>","device_pubkey":"<base64>",
+ "nonce":"<client nonce>","protocol":1,"peer_id":"<host id>"}
+```
+
+A missing, malformed, expired, used, or mismatched token, a wrong protocol, a
+key/id mismatch, or a full peer table is a typed `denied` with a clear reason.
+The nonce is echoed so the client binds the answer to its own hello. A welcomed
+peer is recorded in the server peer table with its last-seen time; peers idle
+past `idle_timeout_ms` are evicted.
+
+### Pairing flow
+
+`zero-meshd` prints a `pairing json` line (and a `zero-mesh:v1:` QR string) with:
+
+```text
+host            bind IP (loopback by default)
+port            the actual UDP port (0 is resolved before printing)
+peer_id         the host device id
+join_payload    zero-join:v1:<token id>:<secret>
+public_key_b64  the host public key
+protocol        1
+```
+
+The QR carries the host:port, peer id, and join token. The guest joins with the
+payload, is denied while pending, and is welcomed after the owner approves. The
+token is single-use across one membership; approval is a separate owner action
+and is never implied by possessing the token. `--auto-approve` exists only as a
+development shortcut and is off by default.
+
+### RPC
+
+After the welcome, each RPC is one stream id in each direction. The request body
+is:
+
+```json
+{"id":<json>,"method":"sessions.list","params":<json>}
+```
+
+and the response is exactly one of:
+
+```json
+{"id":<json>,"result":<json>}
+{"id":<json>,"error":{"code":"...","message":"..."}}
+```
+
+The implemented method names are `sessions.list`, `transcript`, `prompt`,
+`steer`, `queue`, `cancel`, `approval.respond`, `secret.submit`, and `share`.
+`FileMeshHandler` implements `sessions.list`, `transcript`, `prompt`, `queue`,
+`cancel`, and `share`; `steer`, `approval.respond`, and `secret.submit` return
+a typed `unsupported_method` until their providers exist. An unknown method is
+also `unsupported_method`. A response larger than `MAX_RPC_BYTES` (1 MiB) is
+replaced by a typed limit error. The client sends one stream per RPC, retransmits
+lost fragments, keepalives while the call is open, and closes the stream after
+the response.
+
+`zero-meshd`'s file handler is deliberately model-free:
+
+| Method | Behaviour |
+|---|---|
+| `sessions.list` | lists `<data-dir>/sessions/*.jsonl` with name, bytes, and modified time |
+| `transcript` | reads one session (`{"name", "limit"}`), bounded to 4 MiB and 10 000 lines |
+| `prompt` | appends `{seq, received_ms, role, text}` to `<data-dir>/.zero/queue/inbox.jsonl` |
+| `queue` | lists uncancelled queued prompts |
+| `cancel` | marks `{"seq"}` cancelled |
+| `share` | writes `{"name", "content"}` under `<data-dir>/.zero/inbox/` |
+
+Every path is a plain file name: `..`, separators, control characters, and
+absolute paths are refused. No model call, HTTP request, or outbound connection
+is made by the daemon.
+
+### Security boundaries
+
+- The join token is single-use per membership and the device still needs owner
+  approval; a token alone yields `denied` pending.
+- Membership approval is the authorisation gate. Approval is not carried by the
+  token and is not implied by a successful token check.
+- **The UDP payloads are plaintext.** Transport encryption and key agreement
+  from the ADR are still future work. A LAN observer can read RPC bodies, so the
+  default loopback bind and the explicit `--lan` opt-in are the current
+  boundary. Do not expose the daemon to an untrusted network until mesh crypto
+  lands.
+- The file handler bounds peers, streams, control/RPC payloads, session reads,
+  prompts, and shared artifacts. Unknown methods and malformed JSON are typed
+  errors; corrupt datagrams are dropped and counted, not fatal.
+- `zero-meshd` prints the owner/join material to stdout; treat that console and
+  the `owner-key.json` seed file as secrets.
+
+### Android usage
+
+The Android app is the `MeshClient` side:
+
+1. scan the host QR/pairing JSON, which gives `host`, `port`, `peer_id`, and
+   `join_payload`;
+2. bind a loopback/local UDP socket and send the `hello` control frame with its
+   device key and the parsed join payload;
+3. on `denied` pending, show "waiting for the host to approve this device";
+   retry after approval;
+4. on `welcome`, send JSON RPCs over one stream id per call (`sessions.list`,
+   `transcript`, `prompt`, `steer`, `queue`, `cancel`, `approval.respond`,
+   `secret.submit`, `share`) and reassemble the response;
+5. keep the carrier alive with `MeshClient::keepalive` (or a poll loop) and
+   close each stream after its response.
+
+Because the protocol is the same ZMST framing as the in-process transport, the
+Android client can reuse the framing, retransmission, and replay rules; only the
+UDP socket and JSON control/RPC envelopes are platform glue.
 
 ### Limitations
 
-- **No carrier.** `move_stream` runs both endpoints over one in-memory
-  `DatagramIo`. The real WireGuard-style overlay that supplies the trait is
-  later work; no socket is opened here.
-- **No congestion control.** The window is fixed and the retransmit wait is a
-  configured number of rounds, not an RTT estimate. Sustained loss backs off
-  only by exhausting the retransmit budget. Production needs an in-flight byte
-  cap, pacing, and backoff.
-- **One stream per receiver.** There is no stream multiplexing, so a lost
-  fragment blocks later bytes of that stream (head-of-line within the stream);
-  independent streams are not yet separated.
-- **Corruption fails the stream.** The prototype returns `StreamError::Corrupt`
-  on the first bad datagram. A production receiver must drop the datagram,
-  count it, and let retransmission repair it; a bad packet must not end a
-  healthy stream.
-- **No cryptography.** `DatagramIo` receives plaintext frames in the prototype.
-  The userspace overlay must encrypt and authenticate them; a relay still
-  forwards only ciphertext.
-- **Configured fragment size, not path MTU.** 512 bytes is conservative. A
-  larger value must fit the overlay and outer path, including WireGuard and relay
-  encapsulation.
-- **Modelled time.** The round budget and retransmit wait are loop iterations;
-  nothing here waits, reads a clock, or wakes a radio. Real timers, battery, and
-  metered-link behaviour belong to the carrier and the presence/cost policy.
+- **No carrier encryption.** The loopback UDP endpoint is plaintext; the real
+  WireGuard-style overlay and key agreement are still later work. A relay would
+  forward ciphertext only once that exists.
+- **Congestion control is a prototype.** EWMA RTT, halving cwnd, and per-tick
+  pacing are bounded and testable but not TCP/QUIC-grade. Sustained loss on a
+  metered mobile link needs a real pacing clock and backoff policy.
+- **The legacy `move_stream` path is strict.** It fails on the first corrupt
+  datagram by design (its original test asserts that); use `StreamMux` or
+  `move_streams` for the drop-and-retransmit behaviour.
+- **One configured join token.** `MeshServer` validates against the one signed
+  token it was given. Rotating invites and keeping a token ledger across restarts
+  is caller configuration; `zero-meshd` persists one token file.
+- **`zero-meshd` is a prototype host.** It has no model, no real agent loop, and
+  no cross-platform service wrapper. `prompt` only queues to `inbox.jsonl` for a
+  daemon/agent to consume.
+- **Plain JSON control.** The handshake/RPC envelope is versioned only by
+  `protocol` and the ZMST `PROTOCOL_VERSION`; there is no negotiation or
+  schema-version migration yet.
+- **Configured fragment size, not path MTU.** 512 bytes is conservative; a larger
+  value must fit the overlay and outer path.
+- **Modelled time.** The in-process mux takes `now_ms` from the caller; the UDP
+  endpoint reads the host clock. There is no timer thread, no sleeping in the
+  transport, and no radio wake management here.
 
 ## Trust-flow limitations
 
@@ -1419,12 +1605,14 @@ serde, and a source scan that proves the module names no socket and no clock.
 - **Scope.** There is no multicast socket, mDNS responder, STUN socket, punch
   carrier, TCP/443 dial, relay transport, or TUN device here. T-MESH-01,
   T-MESH-02, T-MESH-03, T-MESH-04, T-MESH-05, T-MESH-06, T-MESH-07, T-MESH-08,
-  and T-MESH-09 are pure state machines (T-MESH-07 is the in-process transport
-  prototype); the identity flow, the signed-snapshot flow, announce
-  accept/ignore, the NAT decision table and punch state machine, the
-  ciphertext-only relay checks, the one-action offer and QR/code join, the
-  quorum/revocation rules, presence/cost decisions, and the lossy-datagram
-  session stream are exercised without a network.
+  and T-MESH-09 are pure state machines, with two transport prototypes: the
+  in-process ZMST stream (`transport::move_streams`) and the loopback-first UDP
+  mesh endpoint (`mesh_endpoint`, served by `zero-meshd`). The identity flow,
+  the signed-snapshot flow, announce accept/ignore, the NAT decision table and
+  punch state machine, the ciphertext-only relay checks, the one-action offer
+  and QR/code join, the quorum/revocation rules, presence/cost decisions, the
+  lossy-datagram session stream, and the UDP handshake/RPC surface are exercised
+  without an external network.
 
 ## Test evidence
 
@@ -1435,14 +1623,15 @@ $env:CARGO_INCREMENTAL='0'; cargo test -p zero-mesh -j 1
 $env:CARGO_INCREMENTAL='0'; cargo clippy -p zero-mesh --all-targets -j 1 -- -D warnings
 ```
 
-`cargo test -p zero-mesh` runs 246 tests: 16 in `bundle::tests`, 17 in
-`discovery::tests`, 12 in `fence::tests`, 13 in `identity::tests`, 14 in
-`join_ux::tests`, 16 in `partition::tests`, 19 in `portability::tests`, 12 in
-`presence::tests`, 14 in `relay::tests`, 12 in `restore::tests`, 17 in
-`snapshot::tests`, 15 in `state::tests`, 17 in `transfer::tests`, 16 in
-`transport::tests`, 18 in `traversal::tests`, 7 in `trip_matrix::tests`, and 11
-in `vault_transfer::tests`. There are no integration tests, no network access,
-no sockets, and no timers.
+`cargo test -p zero-mesh` runs 264 tests: 16 in `bundle::tests`, 17 in
+`discovery::tests`, 12 in `fence::tests`, 14 in `identity::tests`, 14 in
+`join_ux::tests`, 7 in `mesh_endpoint::tests`, 16 in `partition::tests`, 19 in
+`portability::tests`, 12 in `presence::tests`, 14 in `relay::tests`, 12 in
+`restore::tests`, 17 in `snapshot::tests`, 15 in `state::tests`, 17 in
+`transfer::tests`, 26 in `transport::tests`, 18 in `traversal::tests`, 7 in
+`trip_matrix::tests`, and 11 in `vault_transfer::tests`. There are no
+integration tests, no external network access, and no timers in the stream
+layer; `mesh_endpoint` uses loopback UDP sockets and threads only in its tests.
 
 | Test | Proves |
 |---|---|
@@ -1459,6 +1648,7 @@ no sockets, and no timers.
 | `membership_survives_a_serde_round_trip` | Membership, pending joins, consumed tokens, and a token round-trip through JSON unchanged. |
 | `a_duplicate_join_is_idempotent_and_a_pending_duplicate_is_refused` | A second pending request is refused without consuming a token; approval stays idempotent and leaves one device. |
 | `malformed_ids_and_keys_are_typed` | Bad owner keys, bad token ids, a zero ttl (`zero.fnd.invalid_input`), and a ttl above the ceiling (`zero.fnd.limit_exceeded`) are refused. |
+| `a_seeded_key_reproduces_the_same_identity` | A persisted 32-byte seed derives the same device id/public key and can sign for verification, which is what `zero-meshd --owner-key` relies on. |
 
 Join UX tests in `join_ux::tests`:
 
@@ -1621,3 +1811,25 @@ Transport tests in `transport::tests`:
 | `peer_ids_configs_and_stats_survive_serde` | `PeerId`, `StreamConfig`, and `TransferStats` round-trip through JSON; a peer id is a bare string. |
 | `peer_ids_are_bounded` | An empty peer id is invalid and an over-long one is oversized. |
 | `the_module_opens_no_socket_and_reads_no_clock` | The module source names no UDP/TCP socket, no IP address API, no clock, and no address resolution. |
+| `adaptive_cwnd_grows_on_ack_and_halves_on_timeout` | The initial cwnd fills the first flight; an ack grows cwnd and samples RTT/RTO; a timeout halves cwnd to the floor, doubles the RTO, and retransmits every due fragment. |
+| `pacing_limits_frames_per_tick` | A tick emits at most `pacing_fragments` frames even with a larger cwnd. |
+| `replay_window_rejects_stale_and_suppresses_duplicates` | A fragment older than the replay window is counted stale, an in-window duplicate is suppressed, and the contiguous prefix is unchanged. |
+| `keepalive_idle_and_close_frames_are_emitted` | The mux emits a kind-2 keepalive on its interval, reports idleness from the last inbound datagram, and a close retires local stream state. |
+| `stream_ids_are_bounded_and_control_is_reserved` | Stream id 0 is refused for data, the stream count is bounded, and an over-bound open is `Oversized`. |
+| `adaptive_config_bounds_are_enforced` | Zero/over-ceiling cwnd, RTO, replay-window, and idle/keepalive combinations are typed. |
+| `control_keepalive_and_close_frames_round_trip` | Kinds 2, 3, and 4 encode and decode, and a flipped byte is still corrupt. |
+| `a_corrupt_fragment_is_dropped_and_retransmitted` | A bad-hash fragment is dropped and counted, the sender retransmits, and the stream still arrives byte-identically. |
+| `multiplexed_streams_progress_independently_under_loss` | Targeted loss on stream 1 lets the control stream complete first and both streams finish exactly. |
+| `move_streams_moves_session_and_control_byte_identically` | A session JSONL stream and a control stream cross one lossy/reordering/duplicating carrier byte-identically with retransmits, reordering, and duplicate suppression counted. |
+
+Mesh endpoint tests in `mesh_endpoint::tests`:
+
+| Test | Proves |
+|---|---|
+| `udp_carrier_refuses_non_loopback_without_the_lan_opt_in` | A wildcard/non-loopback bind is refused without the opt-in; loopback binds. |
+| `a_handshake_without_a_token_is_denied` | A hello with no join token gets a typed `denied` reason naming the missing token. |
+| `a_valid_token_is_pending_until_the_owner_approves` | A valid token records a pending join and is denied; the owner approval then welcomes a reconnect, and the offer carries the bound host/port/peer id/join payload. |
+| `rpc_over_lossy_and_corrupting_udp_recovers` | A real loopback UDP server answers `sessions.list`, `transcript`, `prompt`, `queue`, `cancel`, and `share` under deterministic loss/duplication/reordering and a one-shot corrupt fragment; the server counts `dropped_corrupt`, and an unknown method is a typed error. |
+| `an_idle_peer_is_evicted` | A welcomed peer with no traffic past the idle timeout is removed and counted. |
+| `the_file_handler_serves_sessions_queue_and_artifacts` | The model-free handler lists/reads sessions, queues and cancels prompts, writes artifacts, refuses path traversal, and returns `unsupported_method`. |
+| `server_client_and_handler_bounds_are_typed` | Peer, protocol, idle/keepalive, and client timeout bounds are refused before use. |

@@ -207,16 +207,9 @@ fn derive_kek(passphrase: Option<&str>, salt: &[u8], path: &Path) -> Result<[u8;
         }
         None => {
             let machine = path.with_extension("machine");
-            let bytes = if machine.exists() {
-                std::fs::read(&machine)?
-            } else {
-                let bytes = random_bytes(32);
-                std::fs::write(&machine, &bytes)?;
-                restrict(&machine)?;
-                bytes
-            };
+            let key = crate::machine_key::MachineKey::load_or_create(&machine)?;
             let mut out = [0u8; 32];
-            out.copy_from_slice(blake3::hash(&bytes).as_bytes());
+            out.copy_from_slice(blake3::hash(key.as_bytes()).as_bytes());
             Ok(out)
         }
     }
@@ -364,6 +357,40 @@ mod tests {
     use zero_types::protected::ProtectedPaths;
 
     #[test]
+    fn the_memory_keychain_is_scoped_and_deletes_exactly_one_entry() {
+        let mut keychain = MemoryKeychain::default();
+        assert_eq!(keychain.get("openai", "work").unwrap(), None);
+        keychain.set("openai", "work", "sk-work").unwrap();
+        keychain.set("openai", "personal", "sk-personal").unwrap();
+        keychain.set("anthropic", "work", "sk-ant").unwrap();
+
+        // Values are scoped by provider *and* account, not by one of them.
+        assert_eq!(keychain.get("openai", "work").unwrap().as_deref(), Some("sk-work"));
+        assert_eq!(
+            keychain.get("openai", "personal").unwrap().as_deref(),
+            Some("sk-personal")
+        );
+        assert_eq!(keychain.get("anthropic", "work").unwrap().as_deref(), Some("sk-ant"));
+        assert_eq!(keychain.get("anthropic", "personal").unwrap(), None);
+
+        // A later set replaces the value instead of appending.
+        keychain.set("openai", "work", "sk-rotated").unwrap();
+        assert_eq!(keychain.get("openai", "work").unwrap().as_deref(), Some("sk-rotated"));
+
+        // Deleting one entry leaves the neighbours alone.
+        keychain.delete("openai", "work").unwrap();
+        assert_eq!(keychain.get("openai", "work").unwrap(), None);
+        assert_eq!(
+            keychain.get("openai", "personal").unwrap().as_deref(),
+            Some("sk-personal")
+        );
+        assert_eq!(keychain.get("anthropic", "work").unwrap().as_deref(), Some("sk-ant"));
+
+        // Deleting a missing entry is a no-op, not an error.
+        keychain.delete("openai", "missing").unwrap();
+    }
+
+    #[test]
     fn the_no_keychain_store_never_writes_a_plaintext_secret() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("creds.enc");
@@ -415,6 +442,124 @@ mod tests {
     }
 
     #[test]
+    fn account_management_refuses_unknown_targets_and_tracks_the_active_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.enc");
+        let mut store = EncryptedStore::open(&path, None).unwrap();
+        store.set("openai", "work", "sk-work").unwrap();
+        store.set("openai", "personal", "sk-personal").unwrap();
+        store.set("anthropic", "default", "sk-ant").unwrap();
+
+        // Unknown targets are refused, never silently created.
+        assert_eq!(
+            store.switch("openai", "missing").unwrap_err().code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            store.rename("openai", "missing", "other").unwrap_err().code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            store.rename("missing", "a", "b").unwrap_err().code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(store.active("openai").as_deref(), Some("work"));
+
+        // Deleting a non-active account leaves the active pointer alone.
+        store.delete("openai", "personal").unwrap();
+        assert_eq!(store.active("openai").as_deref(), Some("work"));
+        assert_eq!(store.get("openai", "personal").unwrap(), None);
+        assert_eq!(store.accounts("openai"), vec!["work"]);
+
+        // Deleting the active account clears the pointer instead of leaving a
+        // dangling name that would later resolve a secret by accident.
+        store.delete("openai", "work").unwrap();
+        assert_eq!(store.active("openai"), None);
+        assert!(store.accounts("openai").is_empty());
+        assert_eq!(
+            store.get_immutable("openai", "work").unwrap(),
+            None
+        );
+
+        // Setting the active secret needs an active account.
+        assert_eq!(
+            store.set_active_secret("openai", "sk-new").unwrap_err().code(),
+            ErrorCode::NotFound
+        );
+        let mut restored = EncryptedStore::open(dir.path().join("c.enc"), None);
+        // The empty provider was persisted, so a fresh open has no active account.
+        assert_eq!(restored.as_mut().unwrap().active("openai"), None);
+        restored.as_mut().unwrap().switch("anthropic", "default").unwrap();
+        restored
+            .as_mut()
+            .unwrap()
+            .set_active_secret("anthropic", "sk-ant-rotated")
+            .unwrap();
+        assert_eq!(
+            restored
+                .as_mut()
+                .unwrap()
+                .get_immutable("anthropic", "default")
+                .unwrap()
+                .as_deref(),
+            Some("sk-ant-rotated")
+        );
+
+        // The rotation survives a reopen: a set() that never reached disk would
+        // read back the old value here.
+        let mut final_store = EncryptedStore::open(&path, None).unwrap();
+        assert_eq!(
+            final_store.get("anthropic", "default").unwrap().as_deref(),
+            Some("sk-ant-rotated")
+        );
+        assert_eq!(final_store.accounts("openai"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_envelope_is_bound_to_the_machine_key_that_wrote_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_dir = dir.path().join("first");
+        let second_dir = dir.path().join("second");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        let first = first_dir.join("creds.enc");
+        let second = second_dir.join("creds.enc");
+        let mut a = EncryptedStore::open(&first, None).unwrap();
+        a.set("openai", "default", "sk-first-machine").unwrap();
+        let mut b = EncryptedStore::open(&second, None).unwrap();
+        b.set("openai", "default", "sk-second-machine").unwrap();
+        drop(a);
+        drop(b);
+
+        // Copying one machine's envelope onto another must not unlock: the KEK
+        // must depend on the per-machine key, not a constant.
+        std::fs::copy(&first, &second).unwrap();
+        let error = match EncryptedStore::open(&second, None) {
+            Ok(_) => panic!("a foreign envelope must not open"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(
+                error.code(),
+                ErrorCode::TamperDetected | ErrorCode::Corrupt
+            ),
+            "unexpected {:?}",
+            error.code()
+        );
+
+        // A machine store refuses a passphrase and vice versa, instead of
+        // quietly deriving a different key.
+        let machine_store = dir.path().join("m.enc");
+        let _ = EncryptedStore::open(&machine_store, None).unwrap();
+        assert_eq!(
+            EncryptedStore::open(&machine_store, Some("pass"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
     fn child_env_is_scrubbed_and_one_refresher_wins() {
         let env = scrubbed_env([
             ("PATH".to_string(), "/bin".to_string()),
@@ -451,5 +596,135 @@ mod tests {
         assert_eq!(import_plaintext(&old, &mut store, &trash).unwrap(), 1);
         assert_eq!(store.get("openai", "work").unwrap().as_deref(), Some("sk-imported"));
         assert!(!old.exists(), "the old plaintext file is trashed");
+    }
+
+    #[test]
+    fn mutating_any_credential_envelope_field_is_refused() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mutate.enc");
+        {
+            let mut store = EncryptedStore::open(&path, Some("correct horse")).unwrap();
+            store.set("openai", "default", "sk-mutation-secret").unwrap();
+        }
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        for field in ["salt_b64", "wrapped_key_b64", "data_nonce_b64", "data_b64"] {
+            let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+            let encoded = value[field].as_str().expect(field).to_string();
+            let mut raw = B64.decode(encoded).unwrap();
+            assert!(!raw.is_empty(), "{field} must not be empty");
+            raw[0] ^= 0x5a;
+            value[field] = serde_json::Value::String(B64.encode(raw));
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let error = EncryptedStore::open(&path, Some("correct horse"))
+                .expect_err("a mutated envelope field must fail closed");
+            assert!(
+                matches!(error.code(), ErrorCode::TamperDetected | ErrorCode::Corrupt),
+                "{field}: unexpected {:?}",
+                error.code()
+            );
+        }
+
+        // A KDF substitution must not silently fall back to another unlock path.
+        let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+        value["kdf"] = serde_json::Value::String("machine".into());
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(EncryptedStore::open(&path, Some("correct horse")).is_err());
+
+        // Truncation and appended bytes are refused, never parsed as a secret.
+        std::fs::write(&path, &original.as_bytes()[..original.len() / 2]).unwrap();
+        assert!(EncryptedStore::open(&path, Some("correct horse")).is_err());
+        std::fs::write(&path, format!("{original}extra")).unwrap();
+        assert!(EncryptedStore::open(&path, Some("correct horse")).is_err());
+    }
+
+    #[test]
+    fn debug_never_renders_values_and_short_ciphertexts_fail_closed() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("debug.enc");
+        let mut store = EncryptedStore::open(&path, Some("correct horse")).unwrap();
+        store.set("openai", "work", "sk-debug-secret").unwrap();
+
+        let rendered = format!("{store:?}");
+        assert!(rendered.contains("EncryptedStore"), "{rendered}");
+        assert!(rendered.contains("debug.enc"), "{rendered}");
+        assert!(!rendered.contains("sk-debug-secret"));
+
+        // The length check is on nonce+ciphertext. Exactly a nonce with no
+        // ciphertext reaches the AEAD and fails as tampering; anything shorter
+        // than a nonce is corrupt before the AEAD runs. Both are refused with
+        // the documented code, and the 12-byte boundary is asserted exactly so
+        // `<` cannot silently become `<=`.
+        let original = std::fs::read_to_string(&path).unwrap();
+        let nonce = serde_json::from_str::<serde_json::Value>(&original).unwrap()
+            ["data_nonce_b64"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for (nonce_b64, data_b64, expected, note) in [
+            (nonce.clone(), String::new(), ErrorCode::TamperDetected, "nonce only"),
+            (String::new(), B64.encode([0u8; 11]), ErrorCode::Corrupt, "shorter than a nonce"),
+            (String::new(), B64.encode([0u8; 12]), ErrorCode::TamperDetected, "nonce with no tag"),
+            (nonce.clone(), B64.encode([0u8; 11]), ErrorCode::TamperDetected, "short data after a nonce"),
+        ] {
+            let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+            value["data_nonce_b64"] = serde_json::Value::String(nonce_b64);
+            value["data_b64"] = serde_json::Value::String(data_b64);
+            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let error = EncryptedStore::open(&path, Some("correct horse"))
+                .expect_err(note);
+            assert_eq!(error.code(), expected, "{note}");
+        }
+    }
+
+    #[test]
+    fn a_refresh_lock_fails_on_real_errors_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A missing parent directory is an error, not "someone else holds the
+        // lock": reporting busy would silently disable refresh forever.
+        let missing = dir.path().join("no").join("such").join("dir").join("refresh.lock");
+        assert!(RefreshLock::acquire(&missing).is_err());
+
+        let path = dir.path().join("refresh.lock");
+        let first = RefreshLock::acquire(&path).unwrap();
+        assert!(first.is_some());
+        assert_eq!(
+            RefreshLock::acquire(&path).unwrap().map(|_| ()),
+            None,
+            "a held lock is reported as busy"
+        );
+        drop(first);
+        assert!(!path.exists(), "drop releases the lock file");
+        assert!(
+            RefreshLock::acquire(&path).unwrap().is_some(),
+            "the lock is acquirable again after drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_store_file_is_owner_only_after_every_save() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds.enc");
+        let mut store = EncryptedStore::open(&path, Some("correct horse")).unwrap();
+        store.set("openai", "default", "sk-owner-only").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the store is owner-only after a save");
+
+        // A second save replaces the file through a temporary, which would
+        // reset the mode; `restrict` must put it back.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        store.set("openai", "default", "sk-again").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the store is owner-only after every save");
     }
 }

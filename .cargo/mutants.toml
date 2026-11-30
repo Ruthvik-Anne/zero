@@ -1,0 +1,28 @@
+# cargo-mutants configuration (https://mutants.rs/).
+#
+# Scope and policy live in `docs/mutation-testing.md`. The short rule: a
+# surviving mutant is a bug in the test suite, not a nuisance. Add an assertion,
+# or record the mutant as equivalent in that document — never widen an exclusion
+# to make a run green. Exclusions below are structural (no library logic), not a
+# convenience.
+
+profile = "mutants"
+
+# A mutant that makes a test hang is killed by the timeout. The floors below
+# keep slow Windows checkouts from producing false timeouts: under a mutant the
+# DPAPI and lock tests run slower than the baseline, and the run-3 budgets
+# (~90s) produced two false timeouts whose logs show the suite failing (caught).
+minimum_test_timeout = 240.0
+timeout_multiplier = 4.0
+
+# Only library code is mutated; binaries and build scripts are thin shells.
+exclude_globs = [
+  "crates/*/src/bin/**",
+  "crates/*/build.rs",
+  "xtask/**",
+]
+
+# Respect .gitignore when copying the tree into the mutation build directory.
+# Without this, a Gradle daemon holding `android/.gradle` locks makes the copy
+# fail, and build outputs are copied for nothing.
+gitignore = true

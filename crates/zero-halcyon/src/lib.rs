@@ -40,6 +40,7 @@ pub mod adapters;
 pub mod behaviour;
 pub mod discovery;
 pub mod flags;
+pub mod gate;
 pub mod keys;
 pub mod todo_sync;
 pub mod verify;
@@ -91,3 +92,5 @@ pub use verify::{
     MAX_PIN_FILE_BYTES, MAX_SIGNATURE_B64_BYTES, MODE_DOCUMENT_VERSION, PUBLIC_KEY_BYTES,
     SIGNATURE_BYTES,
 };
+
+pub use gate::HalcyonGate;

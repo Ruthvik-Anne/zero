@@ -10,6 +10,7 @@ pub mod freshness;
 pub mod measured;
 pub mod ollama;
 pub mod openai;
+pub mod opencode_serve;
 pub mod pool;
 pub mod provider;
 pub mod roles;
@@ -41,6 +42,10 @@ pub use measured::{
 };
 pub use ollama::{OllamaConfig, OllamaProvider, ToolSupport};
 pub use openai::{OpenAiConfig, OpenAiProvider};
+pub use opencode_serve::{
+    free_model_ids, OpencodeServeConfig, OpencodeServeProvider, ServeProbe, DEFAULT_BASE_URL,
+    PROVIDER_ID as OPENCODE_PROVIDER_ID, SERVER_USERNAME as OPENCODE_SERVER_USERNAME,
+};
 pub use pool::{
     seed_default, tier_for_combined_rate, Availability, ModelCost, ModelEntry, PoolSeed,
     RateLimits, Seed, Source, DEFAULT_SEED_JSON, MAX_SEED_BYTES, SEED_SCHEMA_VERSION,

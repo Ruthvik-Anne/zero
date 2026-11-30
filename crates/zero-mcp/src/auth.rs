@@ -2076,4 +2076,85 @@ mod tests {
         assert!(canonical_resource(&url("https://server-a.example/mcp#fragment")).is_err());
         assert!(canonical_resource(&url("https://user@server-a.example/mcp")).is_err());
     }
+    #[test]
+    fn mutating_any_token_or_binding_field_is_refused() {
+        let now = 1_000_000;
+        let token = token_for(
+            SERVER_A,
+            ISSUER,
+            CLIENT_ID,
+            Some(SERVER_A),
+            Some(now + 60_000),
+        );
+        let binding = TokenBinding::new(&url(ISSUER), &url(SERVER_A), CLIENT_ID)
+            .unwrap()
+            .with_audience(SERVER_A);
+        validate_token(&token, &binding, now).expect("baseline");
+
+        // Every binding field is load-bearing: change one and the token is refused.
+        let mutations: Vec<(&str, Box<dyn Fn(&mut TokenBinding)>)> = vec![
+            (
+                "issuer",
+                Box::new(|b: &mut TokenBinding| b.issuer = url("https://evil.example")),
+            ),
+            (
+                "resource",
+                Box::new(|b: &mut TokenBinding| b.resource = url(SERVER_B)),
+            ),
+            (
+                "client id",
+                Box::new(|b: &mut TokenBinding| b.client_id = "other".into()),
+            ),
+            (
+                "audience",
+                Box::new(|b: &mut TokenBinding| b.audience = Some("other-audience".into())),
+            ),
+        ];
+        for (name, mutate) in mutations {
+            let mut mutated = binding.clone();
+            mutate(&mut mutated);
+            let error = validate_token(&token, &mutated, now)
+                .expect_err("a mutated binding must fail closed");
+            assert_eq!(error.code(), ErrorCode::ProviderAuth, "{name}");
+            assert!(
+                !error.message().contains(&token.token),
+                "{name} leaked the token"
+            );
+        }
+
+        // The token side is equally load-bearing. A mutated token field either
+        // breaks the binding or the expiry check; none of them may pass.
+        let broken = [
+            token_for(SERVER_B, ISSUER, CLIENT_ID, Some(SERVER_A), Some(now + 60_000)),
+            token_for(
+                SERVER_A,
+                "https://evil.example",
+                CLIENT_ID,
+                Some(SERVER_A),
+                Some(now + 60_000),
+            ),
+            token_for(SERVER_A, ISSUER, "other", Some(SERVER_A), Some(now + 60_000)),
+            token_for(
+                SERVER_A,
+                ISSUER,
+                CLIENT_ID,
+                Some("other-audience"),
+                Some(now + 60_000),
+            ),
+            token_for(SERVER_A, ISSUER, CLIENT_ID, Some(SERVER_A), Some(now - 1)),
+        ];
+        for mutated in broken {
+            let error =
+                validate_token(&mutated, &binding, now).expect_err("a mutated token must fail");
+            assert_eq!(error.code(), ErrorCode::ProviderAuth);
+        }
+
+        // Mutating only the secret itself does not grant access anywhere else.
+        let mut swapped = token.clone();
+        swapped.token = "different-secret".into();
+        assert!(validate_token(&swapped, &binding, now).is_ok());
+        let elsewhere = TokenBinding::new(&url(ISSUER), &url(SERVER_B), CLIENT_ID).unwrap();
+        assert!(validate_token(&swapped, &elsewhere, now).is_err());
+    }
+
 }

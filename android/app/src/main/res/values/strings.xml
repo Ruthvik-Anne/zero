@@ -1,0 +1,224 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Zero</string>
+
+    <!-- Global actions -->
+    <string name="action_back">Back</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_approvals">Approvals</string>
+    <string name="action_secrets">Secrets</string>
+    <string name="action_sessions">Sessions</string>
+    <string name="action_send">Send</string>
+    <string name="action_allow">Allow</string>
+    <string name="action_deny">Deny</string>
+    <string name="action_sign_out">Sign out</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_open">Open</string>
+    <string name="error_generic">Something went wrong: %1$s</string>
+    <string name="error_unknown">unknown error</string>
+    <string name="error_not_paired">This phone is not paired. Pair with a Zero host first.</string>
+    <string name="error_not_connected">The mesh is not connected yet. Try again in a moment.</string>
+    <string name="mesh_key_unavailable">The device key could not be opened.</string>
+    <string name="settings_value_none">—</string>
+    <string name="sessions_load_failed">Sessions could not be loaded.</string>
+    <string name="transcript_load_failed">Messages could not be loaded.</string>
+    <string name="approval_send_failed_generic">The decision was not sent.</string>
+    <string name="secret_send_failed_generic">The secret was not sent.</string>
+    <string name="composer_send_failed_generic">The message was not sent.</string>
+    <string name="composer_cancel_failed_generic">The turn was not cancelled.</string>
+    <string name="pair_error_enter_token">Enter the join token from the host.</string>
+    <string name="pair_error_enter_endpoint">Enter the host and port.</string>
+    <string name="share_intent_missing">The share intent is missing.</string>
+    <string name="share_invalid_item">This shared item is not valid.</string>
+    <string name="share_cannot_open">The shared item cannot be opened.</string>
+    <string name="share_read_denied">Permission to read the shared item was refused.</string>
+    <string name="share_text_too_large">The shared text exceeds 64 KiB.</string>
+    <string name="share_attachment_too_large">The attachment exceeds %1$d KiB.</string>
+    <string name="share_attachment_unreadable">The shared item cannot be read: %1$s</string>
+    <string name="share_no_text_or_stream">This share has no text or stream.</string>
+
+    <!-- Connection state -->
+    <string name="conn_idle">Not connected</string>
+    <string name="conn_connecting">Connecting to %1$s</string>
+    <string name="conn_handshaking">Handshaking with %1$s</string>
+    <string name="conn_waiting">Waiting for the owner to approve this device</string>
+    <string name="conn_connected">Connected to %1$s</string>
+    <string name="conn_reconnecting">Reconnecting (attempt %1$d) in %2$d ms</string>
+    <string name="conn_failed">Connection failed: %1$s</string>
+    <string name="conn_disconnected">Disconnected: %1$s</string>
+    <string name="conn_closed">closed by the phone</string>
+    <string name="conn_unknown">Unknown connection state</string>
+    <string name="banner_reconnecting">Offline. Reconnecting…</string>
+    <string name="banner_waiting">Waiting for owner approval</string>
+    <string name="banner_denied">This device was denied by the host</string>
+    <string name="banner_offline">Offline. New prompts are queued on this phone.</string>
+    <string name="banner_connected">Live mesh connection</string>
+
+    <!-- Pairing -->
+    <string name="pairing_title">Pair with Zero</string>
+    <string name="pairing_intro">Scan the pairing code shown by the Zero host on your LAN, or enter its address and join token.</string>
+    <string name="pair_scan_title">Scan QR code</string>
+    <string name="pair_scan_hint">Point the camera at the pairing code</string>
+    <string name="pair_scan_start">Start camera</string>
+    <string name="pair_camera_permission">Camera permission is required to scan a pairing code.</string>
+    <string name="pair_camera_permission_action">Grant camera permission</string>
+    <string name="pair_manual_title">Enter manually</string>
+    <string name="pair_manual_locked">Unlock manual entry to type a host and join token.</string>
+    <string name="pair_unlock">Unlock manual entry</string>
+    <string name="pair_host_label">Host and port</string>
+    <string name="pair_host_hint">192.168.1.10:7777</string>
+    <string name="pair_token_label">Join token</string>
+    <string name="pair_token_hint">Paste the token from the host</string>
+    <string name="pair_peer_label">Peer device id (optional)</string>
+    <string name="pair_connect">Connect</string>
+    <string name="pair_connecting">Connecting…</string>
+    <string name="pair_waiting">Waiting for the owner to approve this device…</string>
+    <string name="pair_denied">The host denied this device. Check the join token and try again.</string>
+    <string name="pair_denied_detail">The host denied this device: %1$s</string>
+    <string name="pair_invalid">The pairing details are invalid: %1$s</string>
+    <string name="pair_token_received">Join token received. It stays hidden on this screen.</string>
+    <string name="pair_reveal_token">Reveal token</string>
+    <string name="pair_hide_token">Hide token</string>
+    <string name="pair_token_secret">Join token value</string>
+    <string name="pair_qr_scanned">Pairing code scanned.</string>
+    <string name="pair_try_again">Try again</string>
+    <string name="pair_biometric_title">Unlock pairing</string>
+    <string name="pair_biometric_subtitle">Confirm it is you before entering or revealing a join token.</string>
+    <string name="pair_biometric_unavailable">No biometric or device credential is set up. Set a screen lock, then try again.</string>
+    <string name="pair_biometric_failed">Authentication failed.</string>
+    <string name="pair_permission_required">Allow the camera permission in system settings and return here.</string>
+
+    <!-- Sessions -->
+    <string name="sessions_title">Sessions</string>
+    <string name="sessions_empty_title">No sessions yet</string>
+    <string name="sessions_empty_body">Start a session on the Zero host. It appears here as soon as the mesh connection is live.</string>
+    <string name="sessions_error_title">Could not load sessions</string>
+    <string name="sessions_loading">Loading sessions…</string>
+    <string name="session_unread">%1$d unread</string>
+    <string name="session_state">State: %1$s</string>
+    <string name="session_updated">Updated %1$s</string>
+    <string name="session_open">Open session %1$s</string>
+
+    <!-- Transcript -->
+    <string name="transcript_title">Session</string>
+    <string name="transcript_empty">No messages yet.</string>
+    <string name="transcript_load_more">Load earlier messages</string>
+    <string name="transcript_loading">Loading messages…</string>
+    <string name="transcript_error">Could not load messages: %1$s</string>
+    <string name="transcript_role_user">You</string>
+    <string name="transcript_role_assistant">Zero</string>
+    <string name="transcript_role_system">System</string>
+    <string name="composer_hint">Message this session</string>
+    <string name="composer_label">Message</string>
+    <string name="composer_prompt">Prompt</string>
+    <string name="composer_prompt_desc">Send a new prompt now</string>
+    <string name="composer_steer">Steer</string>
+    <string name="composer_steer_desc">Steer the running turn</string>
+    <string name="composer_queue">Queue</string>
+    <string name="composer_queue_desc">Queue this message behind the current turn</string>
+    <string name="composer_cancel">Cancel</string>
+    <string name="composer_cancel_desc">Cancel the current turn</string>
+    <string name="composer_offline">The mesh is offline. Queue keeps the message on this phone until it reconnects.</string>
+    <string name="composer_sent">Sent.</string>
+    <string name="composer_queued">Queued on this phone. It will be sent after reconnecting.</string>
+    <string name="composer_failed">Could not send: %1$s</string>
+
+    <!-- Approvals -->
+    <string name="approvals_title">Approvals</string>
+    <string name="approvals_empty">No pending approvals.</string>
+    <string name="approvals_empty_body">When the host needs permission for a risky action it appears here.</string>
+    <string name="approval_digest">Digest %1$s</string>
+    <string name="approval_expires">Expires in %1$s</string>
+    <string name="approval_expired">Expired</string>
+    <string name="approval_handled">Already handled</string>
+    <string name="approval_risk">Risk: %1$s</string>
+    <string name="approval_session">Session: %1$s</string>
+    <string name="approval_allow_desc">Allow approval %1$s</string>
+    <string name="approval_deny_desc">Deny approval %1$s</string>
+    <string name="approval_sent">Decision sent.</string>
+    <string name="approval_send_failed">Could not send the decision: %1$s</string>
+    <string name="approval_confirm_allow_title">Allow this action?</string>
+    <string name="approval_confirm_allow_body">The digest is bound to exactly one host action. Allowing it authorizes that action once.</string>
+
+    <!-- Secrets -->
+    <string name="secrets_title">Secrets</string>
+    <string name="secrets_empty">No secret is requested right now.</string>
+    <string name="secrets_empty_body">When the host needs a credential, the prompt appears here. Values are sent once and never stored.</string>
+    <string name="secret_tag">Tag</string>
+    <string name="secret_handle">Handle</string>
+    <string name="secret_session">Session</string>
+    <string name="secret_value_label">Secret value</string>
+    <string name="secret_value_hint">Type or paste the value</string>
+    <string name="secret_submit">Send secret</string>
+    <string name="secret_submitted">Secret sent.</string>
+    <string name="secret_error">Could not send the secret: %1$s</string>
+    <string name="secret_warning">The value is sent over the mesh once. It is not saved, logged, or copied to notifications.</string>
+    <string name="secret_hide">Hide secret</string>
+    <string name="secret_show">Show secret</string>
+
+    <!-- Share -->
+    <string name="share_title">Share with Zero</string>
+    <string name="share_loading">Reading the shared item…</string>
+    <string name="share_error">Cannot share this item: %1$s</string>
+    <string name="share_pick_session">Send to a session</string>
+    <string name="share_pick_body">Choose the session that should receive this attachment.</string>
+    <string name="share_send">Send to session</string>
+    <string name="share_sending">Sending…</string>
+    <string name="share_done">Sent.</string>
+    <string name="share_failed">Could not send: %1$s</string>
+    <string name="share_needs_connection">Sharing needs a live mesh connection. Open Zero, reconnect, then share again.</string>
+    <string name="share_not_paired">Pair this phone with a Zero host before sharing.</string>
+    <string name="share_unsupported">This intent does not carry text or a file.</string>
+    <string name="share_preview_text">Text · %1$d bytes</string>
+    <string name="share_preview_image">Image · %1$s · %2$d bytes</string>
+    <string name="share_preview_file">File · %1$s · %2$d bytes</string>
+    <string name="share_preview_link">Link · %1$s</string>
+    <string name="share_pair_first">Pair this phone</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_connection">Connection</string>
+    <string name="settings_endpoint">Endpoint</string>
+    <string name="settings_peer">Peer device</string>
+    <string name="settings_account">Account label</string>
+    <string name="settings_account_hint">e.g. Pixel on the home LAN</string>
+    <string name="settings_save">Save label</string>
+    <string name="settings_saved">Saved.</string>
+    <string name="settings_notifications">Show approval and secret notifications</string>
+    <string name="settings_notifications_denied">Notifications are blocked in system settings.</string>
+    <string name="settings_theme">Theme</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="settings_push">UnifiedPush</string>
+    <string name="settings_push_unknown">No push endpoint yet. The distributor will register when available.</string>
+    <string name="settings_sign_out">Sign out and forget this host</string>
+    <string name="sign_out_confirm_title">Sign out?</string>
+    <string name="sign_out_confirm_body">The join token and paired peer are removed from this phone. Queued messages stay queued until you pair again.</string>
+    <string name="settings_version">Zero Android %1$s</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_name">Zero session</string>
+    <string name="notification_channel_description">Live mesh connection to your Zero host</string>
+    <string name="notification_title">Zero mesh</string>
+    <string name="notification_stop">Stop</string>
+    <string name="notification_open">Open Zero</string>
+    <string name="notification_approval_channel">Approvals and secrets</string>
+    <string name="notification_approval_channel_description">Alerts when the host needs your decision</string>
+    <string name="notification_approval_title">Approval requested</string>
+    <string name="notification_approval_body">The host is waiting for your decision.</string>
+    <string name="notification_secret_title">Secret requested</string>
+    <string name="notification_secret_body">Open Zero to enter the requested secret.</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_scan_qr">Scan a pairing QR code</string>
+    <string name="cd_show_secret">Show secret value</string>
+    <string name="cd_hide_secret">Hide secret value</string>
+    <string name="cd_connection_status">Connection status</string>
+    <string name="cd_approval_badge">%1$d pending approvals</string>
+    <string name="cd_share_preview">Shared attachment preview</string>
+</resources>

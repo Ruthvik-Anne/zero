@@ -1,0 +1,90 @@
+name: e2e
+
+# Cross-language end-to-end gate (T-PUB-12, PUB-09): build the real Rust
+# zero-meshd, then run the Android :core suite including the live loopback
+# E2E test (ai.zero.core.e2e.ZeroMeshdE2eTest) against it. The E2E skips with
+# an assumption violation when the binary is absent; here it is always built,
+# so a skip means the build step broke.
+
+on:
+  push:
+    branches:
+      - main
+      - "ci/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cross-language-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build zero-meshd
+        run: cargo build -p zero-mesh --bin zero-meshd
+
+      - name: Build zero-daemon
+        run: cargo build -p zero-daemon --bin zero-daemon
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cross-language E2E + core tests
+        working-directory: android
+        env:
+          ZERO_MESH_BIN: ${{ github.workspace }}/target/debug/zero-meshd
+          ZERO_DAEMON_BIN: ${{ github.workspace }}/target/debug/zero-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew :core:test --stacktrace
+
+  # T-PUB-24 requires the same harness on Windows: the loopback UDP path, the
+  # QR/join-token fixture, and the JVM's X25519/ChaCha implementation must all
+  # behave the same on the release host OS.
+  cross-language-e2e-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build zero-meshd
+        run: cargo build -p zero-mesh --bin zero-meshd
+
+      - name: Build zero-daemon
+        run: cargo build -p zero-daemon --bin zero-daemon
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cross-language E2E + core tests (Windows)
+        working-directory: android
+        env:
+          ZERO_MESH_BIN: ${{ github.workspace }}\target\debug\zero-meshd.exe
+          ZERO_DAEMON_BIN: ${{ github.workspace }}\target\debug\zero-daemon.exe
+        run: .\gradlew.bat :core:test --stacktrace

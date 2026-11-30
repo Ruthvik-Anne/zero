@@ -1617,6 +1617,15 @@ mod tests {
         SigningKey::from_bytes(&EMBEDDED_TEST_SEED)
     }
 
+    /// Test-only verification with the fixture key. The production embedded
+    /// path has no built-in key and fails closed, so a test must name its key.
+    fn verify(
+        artifact: &UpdateArtifact,
+        policy: &UpdatePolicy<'_>,
+    ) -> Result<VerifiedUpdate> {
+        verify_update_with_key(artifact, policy, &key().verifying_key())
+    }
+
     fn artifact(files: &[(&str, &[u8])], version: &str, target: &str) -> UpdateArtifact {
         let mut payload = UpdatePayload::new();
         for (path, bytes) in files {
@@ -1734,7 +1743,7 @@ mod tests {
             NEW_VERSION,
             TARGET,
         );
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
         assert_eq!(verified.version(), NEW_VERSION);
         assert_eq!(verified.target(), TARGET);
         assert_eq!(verified.channel(), "stable");
@@ -1793,7 +1802,7 @@ mod tests {
             .payload
             .insert("bin/zero", b"tampered".to_vec())
             .expect("valid path");
-        let error = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).unwrap_err();
+        let error = verify(&artifact, &policy(Some(OLD_VERSION), false)).unwrap_err();
         assert_eq!(error.kind(), UpdateErrorKind::ArtifactInvalid);
         assert_eq!(*error.rollback_state(), RollbackState::NotNeeded);
         assert_eq!(
@@ -1836,7 +1845,7 @@ mod tests {
             NEW_VERSION,
             TARGET,
         );
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
         let options = ApplyOptions {
             health: Some(&FailingHealth),
             ..ApplyOptions::default()
@@ -1878,7 +1887,7 @@ mod tests {
             NEW_VERSION,
             TARGET,
         );
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
         let hook = FailSwapAt(2);
         let options = ApplyOptions {
             swap_hook: Some(&hook),
@@ -1900,21 +1909,21 @@ mod tests {
     fn downgrade_is_refused_unless_allowed() {
         let artifact = artifact(&[("bin/zero", b"older")], OLD_VERSION, TARGET);
 
-        let error = verify_update(&artifact, &policy(Some("0.2.0"), false)).unwrap_err();
+        let error = verify(&artifact, &policy(Some("0.2.0"), false)).unwrap_err();
         assert_eq!(error.kind(), UpdateErrorKind::DowngradeRefused);
 
         let verified =
-            verify_update(&artifact, &policy(Some("0.2.0"), true)).expect("explicit downgrade");
+            verify(&artifact, &policy(Some("0.2.0"), true)).expect("explicit downgrade");
         assert_eq!(verified.version(), OLD_VERSION);
 
         let verified =
-            verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("same version");
+            verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("same version");
         assert_eq!(verified.version(), OLD_VERSION);
 
-        let verified = verify_update(&artifact, &policy(None, false)).expect("fresh install");
+        let verified = verify(&artifact, &policy(None, false)).expect("fresh install");
         assert_eq!(verified.version(), OLD_VERSION);
 
-        let error = verify_update(&artifact, &policy(Some("../0.1.0"), false)).unwrap_err();
+        let error = verify(&artifact, &policy(Some("../0.1.0"), false)).unwrap_err();
         assert_eq!(error.kind(), UpdateErrorKind::VersionInvalid);
     }
 
@@ -2010,7 +2019,7 @@ mod tests {
             allow_downgrade: false,
         };
         assert_eq!(
-            verify_update(&artifact, &wrong).unwrap_err().kind(),
+            verify(&artifact, &wrong).unwrap_err().kind(),
             UpdateErrorKind::WrongTarget
         );
 
@@ -2020,14 +2029,14 @@ mod tests {
             allow_downgrade: false,
         };
         assert_eq!(
-            verify_update(&artifact, &unsupported).unwrap_err().kind(),
+            verify(&artifact, &unsupported).unwrap_err().kind(),
             UpdateErrorKind::WrongTarget
         );
 
         let mut bad_signature = artifact.clone();
         bad_signature.release.signature_b64.clear();
         assert_eq!(
-            verify_update(&bad_signature, &policy(None, false))
+            verify(&bad_signature, &policy(None, false))
                 .unwrap_err()
                 .kind(),
             UpdateErrorKind::SignatureInvalid
@@ -2036,7 +2045,7 @@ mod tests {
         let mut short_signature = artifact.clone();
         short_signature.release.signature_b64 = "AAAA".to_string();
         assert_eq!(
-            verify_update(&short_signature, &policy(None, false))
+            verify(&short_signature, &policy(None, false))
                 .unwrap_err()
                 .kind(),
             UpdateErrorKind::SignatureInvalid
@@ -2045,7 +2054,7 @@ mod tests {
         let mut missing_digest = artifact.clone();
         missing_digest.release.manifest.artifacts[0].sha256.clear();
         assert_eq!(
-            verify_update(&missing_digest, &policy(None, false))
+            verify(&missing_digest, &policy(None, false))
                 .unwrap_err()
                 .kind(),
             UpdateErrorKind::ArtifactInvalid
@@ -2075,7 +2084,7 @@ mod tests {
         fs::write(stage_dir.join("junk"), b"junk").expect("junk");
 
         let artifact = artifact(&[("bin/zero", b"new")], NEW_VERSION, TARGET);
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
 
         let error = apply_update(&verified, &install, &staging, 1_000).unwrap_err();
         assert_eq!(error.kind(), UpdateErrorKind::StagingConflict);
@@ -2112,7 +2121,7 @@ mod tests {
         let install = directory.path().join("install");
         populate_install(&install);
         let artifact = artifact(&[("bin/zero", b"new")], NEW_VERSION, TARGET);
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
         let before = tree(&install);
 
         let error = apply_update(&verified, &install, install.join("staging"), 1_000).unwrap_err();
@@ -2138,7 +2147,7 @@ mod tests {
         let before = tree(&install);
 
         let artifact = artifact(&[("bin/zero", b"new")], NEW_VERSION, TARGET);
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
         let probe = FixedDisk(1);
         let options = ApplyOptions {
             disk: Some(&probe),
@@ -2168,7 +2177,7 @@ mod tests {
             NEW_VERSION,
             TARGET,
         );
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
         let report = apply_update(&verified, &install, &staging, 1_000).expect("apply");
         assert_ne!(tree(&install), before);
 
@@ -2219,7 +2228,7 @@ mod tests {
             NEW_VERSION,
             TARGET,
         );
-        let verified = verify_update(&artifact, &policy(None, false)).expect("verify");
+        let verified = verify(&artifact, &policy(None, false)).expect("verify");
         prepare_staging(&stage, NEW_VERSION).expect("prepare");
         stage_files(&verified, &stage).expect("stage");
         verify_staged(&verified, &stage).expect("clean stage verifies");
@@ -2237,7 +2246,7 @@ mod tests {
         populate_install(&install);
 
         let artifact = artifact(&[("bin/zero", b"new")], "0.2.0-rc.1", TARGET);
-        let verified = verify_update(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
+        let verified = verify(&artifact, &policy(Some(OLD_VERSION), false)).expect("verify");
         let report = apply_update(&verified, &install, &staging, 1_000).expect("apply");
         assert_eq!(report.to_version, "0.2.0-rc.1");
         assert_eq!(

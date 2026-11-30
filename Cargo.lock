@@ -3300,8 +3300,10 @@ dependencies = [
  "tempfile",
  "zero-agent",
  "zero-fs",
+ "zero-halcyon",
  "zero-model",
  "zero-policy",
+ "zero-secrets",
  "zero-store",
  "zero-types",
 ]
@@ -3310,11 +3312,16 @@ dependencies = [
 name = "zero-daemon"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.2.17",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "zero-agent",
+ "zero-halcyon",
+ "zero-mesh",
+ "zero-model",
  "zero-policy",
  "zero-sched",
  "zero-store",

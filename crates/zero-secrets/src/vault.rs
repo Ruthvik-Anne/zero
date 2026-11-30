@@ -259,8 +259,12 @@ pub fn substitute(text: &str, vault: &Vault, project: Option<&str>, destination:
 pub fn parse_placeholders(text: &str) -> Vec<String> {
     let mut tags = Vec::new();
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i + 10 < bytes.len() {
+    // Scan at char boundaries only: byte-at-a-time slicing would panic in the
+    // middle of a multibyte character.
+    for (i, _) in text.char_indices() {
+        if i + 10 >= bytes.len() {
+            break;
+        }
         if text[i..].starts_with("{{secret:") {
             if let Some(end) = text[i + 9..].find("}}") {
                 let tag = &text[i + 9..i + 9 + end];
@@ -277,7 +281,6 @@ pub fn parse_placeholders(text: &str) -> Vec<String> {
                 }
             }
         }
-        i += 1;
     }
     tags
 }
@@ -330,6 +333,29 @@ mod tests {
 
     fn vault(dir: &Path) -> Vault {
         Vault::open(dir.join("vault"), [7u8; 32]).unwrap()
+    }
+
+    #[test]
+    fn putting_the_same_binding_replaces_it_and_keeps_other_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("vault"), [4u8; 32]).unwrap();
+        let scope = Scope::Project("p1".into());
+        vault.put("K", "first", scope.clone(), Some("p1"), 10).unwrap();
+        vault.put("K", "second", scope.clone(), Some("p1"), 20).unwrap();
+
+        // One binding per (tag, scope, project): a second put replaces it.
+        let index = vault.index();
+        let matches: Vec<_> = index.iter().filter(|(tag, _, project)| tag == "K" && project.as_deref() == Some("p1")).collect();
+        assert_eq!(matches.len(), 1, "a repeated put must not accumulate bindings");
+        assert_eq!(vault.resolve("K", Some("p1"), 25).unwrap(), "second");
+
+        // A different project is a different binding and stays resolvable.
+        vault
+            .put("K", "other-project", Scope::Project("p2".into()), Some("p2"), 30)
+            .unwrap();
+        assert_eq!(vault.resolve("K", Some("p1"), 31).unwrap(), "second");
+        assert_eq!(vault.resolve("K", Some("p2"), 31).unwrap(), "other-project");
+        assert_eq!(vault.index().iter().filter(|(tag, _, _)| tag == "K").count(), 2);
     }
 
     #[test]
@@ -401,6 +427,25 @@ mod tests {
     }
 
     #[test]
+    fn the_precommit_guard_is_exact_about_values_and_comments() {
+        // 8 characters is the documented floor for a value-like assignment.
+        assert!(precommit_denies_env("K=12345678"));
+        assert!(!precommit_denies_env("K=1234567"));
+        assert!(!precommit_denies_env("K="));
+        // A comment or a blank line never counts, with or without an `=`.
+        assert!(!precommit_denies_env("# K=12345678"));
+        assert!(!precommit_denies_env("   # K=12345678"));
+        assert!(!precommit_denies_env("\n\n"));
+        // A line without `=` is prose, not an assignment.
+        assert!(!precommit_denies_env("just some text longer than eight"));
+        // One bad line in a file is enough.
+        assert!(precommit_denies_env("# header\nK=12345678\nOTHER=x"));
+        // Surrounding whitespace is trimmed before the length check.
+        assert!(precommit_denies_env("  K =  12345678  "));
+        assert!(!precommit_denies_env("  K =  1234567  "));
+    }
+
+    #[test]
     fn leakage_suite_covers_every_sink() {
         let secret = "sk-leak-check-value";
         let clean = assert_no_leak(secret, &[
@@ -414,5 +459,273 @@ mod tests {
         assert!(clean.is_ok());
         let leaked = assert_no_leak(secret, &[("kernel", "out sk-leak-check-value")]);
         assert!(leaked.is_err());
+        let error = leaked.unwrap_err();
+        assert_eq!(error.code(), ErrorCode::PolicyDenied);
+        assert!(error.message().contains("kernel"), "the error names the sink");
+        assert!(!error.message().contains(secret), "the error never repeats the secret");
+    }
+
+    #[test]
+    fn mutating_a_vault_binding_field_or_ciphertext_is_refused() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("vault"), [9u8; 32]).unwrap();
+        vault
+            .put("K", "vault-secret", Scope::Project("p1".into()), Some("p1"), 0)
+            .unwrap();
+        let index_path = vault.path().join("index.json");
+        let original = std::fs::read_to_string(&index_path).unwrap();
+
+        type Mutation = Box<dyn Fn(&mut serde_json::Value)>;
+        let mutations: Vec<(&str, Mutation)> = vec![
+            (
+                "scope id",
+                Box::new(|value| value["tags"]["K"][0]["scope"]["id"] = serde_json::json!("p2")),
+            ),
+            (
+                "project binding",
+                Box::new(|value| value["tags"]["K"][0]["project"] = serde_json::json!("p2")),
+            ),
+            (
+                "ciphertext",
+                Box::new(|value| {
+                    let encoded = value["tags"]["K"][0]["cipher_b64"].as_str().unwrap().to_string();
+                    let mut raw = B64.decode(encoded).unwrap();
+                    raw[0] ^= 0x33;
+                    value["tags"]["K"][0]["cipher_b64"] = serde_json::Value::String(B64.encode(raw));
+                }),
+            ),
+            (
+                "nonce",
+                Box::new(|value| {
+                    let encoded = value["tags"]["K"][0]["nonce_b64"].as_str().unwrap().to_string();
+                    let mut raw = B64.decode(encoded).unwrap();
+                    raw[0] ^= 0x33;
+                    value["tags"]["K"][0]["nonce_b64"] = serde_json::Value::String(B64.encode(raw));
+                }),
+            ),
+        ];
+
+        for (name, mutate) in mutations {
+            let mut value: serde_json::Value = serde_json::from_str(&original).unwrap();
+            mutate(&mut value);
+            std::fs::write(&index_path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let reopened = Vault::open(dir.path().join("vault"), [9u8; 32]).unwrap();
+            let error = reopened
+                .resolve("K", Some("p1"), 1)
+                .expect_err("a mutated binding must not decrypt");
+            assert!(
+                matches!(
+                    error.code(),
+                    ErrorCode::TamperDetected | ErrorCode::PolicyDenied | ErrorCode::NotFound
+                ),
+                "{name}: unexpected {:?}",
+                error.code()
+            );
+        }
+
+        // Restoring the original bytes restores access; mutations are not sticky.
+        std::fs::write(&index_path, &original).unwrap();
+        let reopened = Vault::open(dir.path().join("vault"), [9u8; 32]).unwrap();
+        assert_eq!(reopened.resolve("K", Some("p1"), 1).unwrap(), "vault-secret");
+    }
+
+    #[test]
+    fn scope_precedence_is_by_rank_not_insertion_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("vault"), [5u8; 32]).unwrap();
+        // Whichever binding is stored first, the higher-ranked scope wins on
+        // resolve, because precedence is a property of the scope, not the order.
+        vault
+            .put("K", "user-first", Scope::User, None, 1)
+            .unwrap();
+        vault
+            .put("K", "project-second", Scope::Project("p1".into()), Some("p1"), 2)
+            .unwrap();
+        assert_eq!(vault.resolve("K", Some("p1"), 3).unwrap(), "project-second");
+
+        let mut other = Vault::open(dir.path().join("other"), [5u8; 32]).unwrap();
+        other
+            .put("K", "project-first", Scope::Project("p1".into()), Some("p1"), 1)
+            .unwrap();
+        other.put("K", "user-second", Scope::User, None, 2).unwrap();
+        assert_eq!(other.resolve("K", Some("p1"), 3).unwrap(), "project-first");
+        assert_eq!(other.resolve("K", None, 3).unwrap(), "user-second");
+    }
+
+    #[test]
+    fn an_unreadable_vault_index_is_never_replaced_by_a_fresh_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        // A directory where the index should be makes the read fail for a reason
+        // other than absence; presenting an empty vault would invite a `put` that
+        // silently replaces whatever the caller could not read.
+        std::fs::create_dir(vault_dir.join("index.json")).unwrap();
+        assert!(Vault::open(&vault_dir, [1u8; 32]).is_err());
+    }
+
+    #[test]
+    fn vault_versions_are_checked_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_dir = dir.path().join("vault");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        // Version 0 predates the versioned index and must keep opening.
+        std::fs::write(vault_dir.join("index.json"), r#"{"version":0,"tags":{}}"#).unwrap();
+        assert!(Vault::open(&vault_dir, [1u8; 32]).is_ok());
+        // A future version is refused with the schema error.
+        std::fs::write(vault_dir.join("index.json"), r#"{"version":2,"tags":{}}"#).unwrap();
+        let error = match Vault::open(&vault_dir, [1u8; 32]) {
+            Ok(_) => panic!("a future vault version must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), ErrorCode::SchemaVersion);
+    }
+
+    #[test]
+    fn tag_names_are_validated_and_the_tag_list_is_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("vault"), [3u8; 32]).unwrap();
+        for bad in ["", "  ", "A B", "K{", "K}", "K\nX"] {
+            assert_eq!(
+                vault.put(bad, "value", Scope::User, None, 0).unwrap_err().code(),
+                ErrorCode::InvalidInput,
+                "`{bad}` must be refused as a tag"
+            );
+        }
+        assert!(
+            Vault::open(dir.path().join("vault"), [3u8; 32]).unwrap().tags().is_empty(),
+            "no refused tag may be stored"
+        );
+        vault.put("ALPHA", "a", Scope::User, None, 0).unwrap();
+        vault.put("BETA", "b", Scope::User, None, 0).unwrap();
+        assert_eq!(
+            vault.tags(),
+            vec!["ALPHA".to_string(), "BETA".to_string()],
+            "tags are listed and carry no values"
+        );
+    }
+
+    #[test]
+    fn rotate_requires_an_existing_tag_and_re_encrypts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("vault"), [3u8; 32]).unwrap();
+        assert_eq!(
+            vault.rotate("MISSING", None, 0).unwrap_err().code(),
+            ErrorCode::NotFound
+        );
+        vault.put("K", "value-one", Scope::User, None, 0).unwrap();
+        let before = vault.index.tags["K"][0].cipher_b64.clone();
+        vault.rotate("K", None, 5).unwrap();
+        let binding = &vault.index.tags["K"][0];
+        assert_eq!(binding.rotated_ms, 5, "rotate stamps the rotation time");
+        assert_ne!(
+            binding.cipher_b64, before,
+            "rotate re-encrypts the value under a fresh ciphertext"
+        );
+        assert_eq!(
+            vault.resolve("K", None, 6).unwrap(),
+            "value-one",
+            "the value survives rotation"
+        );
+    }
+
+    #[test]
+    fn resolve_for_is_scope_exact_and_checks_expiry_per_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("vault"), [3u8; 32]).unwrap();
+        vault.put("K", "user-value", Scope::User, None, 0).unwrap();
+        vault
+            .put("K", "session-value", Scope::Session("s1".into()), None, 0)
+            .unwrap();
+        assert_eq!(vault.resolve_for("K", &Scope::User, 1).unwrap(), "user-value");
+        assert_eq!(
+            vault.resolve_for("K", &Scope::Session("s1".into()), 1).unwrap(),
+            "session-value"
+        );
+        assert_eq!(
+            vault
+                .resolve_for("K", &Scope::Project("p".into()), 1)
+                .unwrap_err()
+                .code(),
+            ErrorCode::NotFound,
+            "a scope with no binding is not found, never guessed"
+        );
+        // Expiry is checked per binding: the session copy expires at 10, the
+        // user copy does not.
+        vault.index.tags.get_mut("K").unwrap()[1].expires_ms = Some(10);
+        vault.save().unwrap();
+        assert_eq!(
+            vault.resolve_for("K", &Scope::Session("s1".into()), 9).unwrap(),
+            "session-value",
+            "one millisecond before expiry still resolves"
+        );
+        assert_eq!(
+            vault
+                .resolve_for("K", &Scope::Session("s1".into()), 10)
+                .unwrap_err()
+                .code(),
+            ErrorCode::ApprovalExpired,
+            "at the expiry instant the binding is expired"
+        );
+        assert_eq!(
+            vault.resolve_for("K", &Scope::User, 10).unwrap(),
+            "user-value",
+            "the un-expired binding in another scope still resolves"
+        );
+    }
+
+    #[test]
+    fn bindings_in_different_scopes_or_projects_coexist() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(dir.path().join("vault"), [3u8; 32]).unwrap();
+        // Same project, different scopes: both stay resolvable.
+        vault
+            .put("K", "project-value", Scope::Project("p1".into()), Some("p1"), 0)
+            .unwrap();
+        vault
+            .put("K", "session-value", Scope::Session("s1".into()), Some("p1"), 1)
+            .unwrap();
+        assert_eq!(vault.index().iter().filter(|(tag, _, _)| tag == "K").count(), 2);
+        assert_eq!(
+            vault.resolve("K", Some("p1"), 2).unwrap(),
+            "project-value",
+            "the project scope outranks the session scope"
+        );
+        // Same scope, different projects: both stay resolvable too.
+        vault
+            .put("J", "one", Scope::Session("s".into()), Some("p1"), 0)
+            .unwrap();
+        vault
+            .put("J", "two", Scope::Session("s".into()), Some("p2"), 1)
+            .unwrap();
+        assert_eq!(vault.index().iter().filter(|(tag, _, _)| tag == "J").count(), 2);
+        assert_eq!(vault.resolve("J", Some("p1"), 2).unwrap(), "one");
+        assert_eq!(vault.resolve("J", Some("p2"), 2).unwrap(), "two");
+    }
+
+    #[test]
+    fn placeholder_parsing_skips_empty_and_duplicate_tags_and_survives_multibyte_text() {
+        assert_eq!(
+            parse_placeholders("x {{secret:}} y Secret(\"\") z"),
+            Vec::<String>::new(),
+            "empty tags are never extracted"
+        );
+        assert_eq!(
+            parse_placeholders("{{secret:A}} and {{secret:A}} and Secret(\"A\")"),
+            vec!["A".to_string()],
+            "each tag is extracted once, whichever syntax carries it"
+        );
+        // Non-ASCII text must not panic: the scan walks char boundaries.
+        let accents = "é".repeat(8);
+        let text = format!("{accents} {} tail", "{{secret:K}}");
+        assert_eq!(parse_placeholders(&text), vec!["K".to_string()]);
+        assert_eq!(
+            parse_placeholders("Secret(\"K\")"),
+            vec!["K".to_string()],
+            "an eleven-byte single-tag text is still scanned"
+        );
     }
 }

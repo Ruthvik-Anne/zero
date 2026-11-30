@@ -47,6 +47,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 /// The stable service name used for start, stop, and status calls.
 pub const SERVICE_NAME: &str = "zero";
 
@@ -1065,6 +1067,211 @@ fn json_string(value: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// zero-daemon lifecycle (T-PUB-01)
+//
+// The daemon binary owns the process; this module owns its contract on disk:
+// the heartbeat file `zero service status` reads, the stop file `zero service
+// stop` writes, and the exact command `zero service start` would run. This
+// module still executes nothing (see the purity test at the bottom): the CLI
+// shell performs the one spawn.
+// ---------------------------------------------------------------------------
+
+/// Heartbeat file name under the daemon data directory.
+pub const DAEMON_HEARTBEAT_FILE: &str = "daemon.json";
+
+/// Stop-request file name under the daemon data directory.
+pub const DAEMON_STOP_FILE: &str = "daemon.stop";
+
+/// The deterministic development provider.
+pub const DAEMON_PROVIDER_SCRIPTED: &str = "scripted";
+
+/// The Halcyon-gated free-model provider.
+pub const DAEMON_PROVIDER_OPENCODE_SERVE: &str = "opencode-serve";
+
+/// Every provider name `zero service start` accepts.
+pub const DAEMON_PROVIDERS: [&str; 2] =
+    [DAEMON_PROVIDER_SCRIPTED, DAEMON_PROVIDER_OPENCODE_SERVE];
+
+/// Largest heartbeat file read, in bytes.
+pub const MAX_HEARTBEAT_BYTES: u64 = 8 * 1024;
+
+/// A heartbeat older than this is treated as not running.
+pub const HEARTBEAT_FRESH_MS: u64 = 10_000;
+
+/// The daemon's default model for the scripted provider.
+pub const DEFAULT_SCRIPTED_MODEL: &str = "scripted-1";
+
+/// One heartbeat record written by `zero-daemon` every second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonHeartbeat {
+    pub pid: u32,
+    pub port: u16,
+    pub bind: String,
+    pub provider: String,
+    pub model: String,
+    /// `running` or `stopped`.
+    pub state: String,
+    /// When the heartbeat was written, in milliseconds since the epoch.
+    pub ts_ms: u64,
+}
+
+impl DaemonHeartbeat {
+    /// Whether this heartbeat describes a live daemon at `now_ms`.
+    pub fn is_running(&self, now_ms: u64) -> bool {
+        self.state == "running" && now_ms.saturating_sub(self.ts_ms) <= HEARTBEAT_FRESH_MS
+    }
+}
+
+/// Validate a provider name for `zero service start`.
+pub fn validate_daemon_provider(name: &str) -> ServiceResult<()> {
+    if DAEMON_PROVIDERS.contains(&name) {
+        return Ok(());
+    }
+    Err(ServiceError::new(
+        ServiceErrorKind::SpecInvalid,
+        format!(
+            "unknown daemon provider `{name}`; expected `scripted` or `opencode-serve`"
+        ),
+    ))
+}
+
+/// The default model for a provider when `--model` is absent.
+pub fn default_daemon_model(provider: &str) -> ServiceResult<String> {
+    match provider {
+        DAEMON_PROVIDER_SCRIPTED => Ok(DEFAULT_SCRIPTED_MODEL.to_string()),
+        DAEMON_PROVIDER_OPENCODE_SERVE => Ok(zero_model::free_model_ids()
+            .into_iter()
+            .next()
+            .unwrap_or_default()),
+        other => Err(ServiceError::new(
+            ServiceErrorKind::SpecInvalid,
+            format!("unknown daemon provider `{other}`"),
+        )),
+    }
+}
+
+/// The heartbeat path for a data directory.
+pub fn daemon_heartbeat_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(DAEMON_HEARTBEAT_FILE)
+}
+
+/// The stop-file path for a data directory.
+pub fn daemon_stop_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(DAEMON_STOP_FILE)
+}
+
+/// Read the daemon heartbeat. `Ok(None)` when no daemon ever ran here; a
+/// malformed or oversized heartbeat is a typed refusal, not a guess.
+pub fn read_daemon_heartbeat(data_dir: &Path) -> ServiceResult<Option<DaemonHeartbeat>> {
+    let path = daemon_heartbeat_path(data_dir);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ServiceError::new(
+                ServiceErrorKind::Manager,
+                format!("cannot stat {}: {error}", path.display()),
+            ))
+        }
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(ServiceError::new(
+            ServiceErrorKind::SpecInvalid,
+            format!("{} must be a regular file, not a symlink", path.display()),
+        ));
+    }
+    if metadata.len() > MAX_HEARTBEAT_BYTES {
+        return Err(ServiceError::new(
+            ServiceErrorKind::LimitExceeded,
+            format!(
+                "{} is {} bytes, above the {MAX_HEARTBEAT_BYTES} byte heartbeat bound",
+                path.display(),
+                metadata.len()
+            ),
+        ));
+    }
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        ServiceError::new(
+            ServiceErrorKind::Manager,
+            format!("cannot read {}: {error}", path.display()),
+        )
+    })?;
+    let heartbeat: DaemonHeartbeat = serde_json::from_str(&text).map_err(|error| {
+        ServiceError::new(
+            ServiceErrorKind::SpecInvalid,
+            format!("{} is not a valid daemon heartbeat: {error}", path.display()),
+        )
+    })?;
+    Ok(Some(heartbeat))
+}
+
+/// Write the stop request the daemon polls for.
+pub fn write_daemon_stop(data_dir: &Path) -> ServiceResult<()> {
+    let path = daemon_stop_path(data_dir);
+    std::fs::write(&path, b"stop").map_err(|error| {
+        ServiceError::new(
+            ServiceErrorKind::Manager,
+            format!("cannot write {}: {error}", path.display()),
+        )
+    })
+}
+
+/// The arguments after the `zero-daemon` binary for `zero service start`.
+/// Everything is validated here so the shell only assembles the command.
+pub fn daemon_start_args(
+    data_dir: &Path,
+    port: u16,
+    provider: &str,
+    model: &str,
+    lan: bool,
+) -> ServiceResult<Vec<String>> {
+    validate_daemon_provider(provider)?;
+    if provider == DAEMON_PROVIDER_OPENCODE_SERVE
+        && !zero_model::free_model_ids().contains(model)
+    {
+        return Err(ServiceError::new(
+            ServiceErrorKind::SpecInvalid,
+            format!(
+                "`{model}` is not a documented free OpenCode model; the gated path refuses anything else"
+            ),
+        ));
+    }
+    let text = data_dir.to_string_lossy();
+    if text.chars().any(char::is_control) {
+        return Err(ServiceError::new(
+            ServiceErrorKind::SpecInvalid,
+            "the daemon data directory must not contain control characters",
+        ));
+    }
+    let mut args = vec![
+        "--data-dir".to_string(),
+        text.into_owned(),
+        "--port".to_string(),
+        port.to_string(),
+        "--provider".to_string(),
+        provider.to_string(),
+        "--model".to_string(),
+        model.to_string(),
+    ];
+    if lan {
+        args.push("--lan".to_string());
+    }
+    Ok(args)
+}
+
+/// The command line `zero service start` runs, for display and logging.
+pub fn render_daemon_start_command(
+    data_dir: &Path,
+    port: u16,
+    provider: &str,
+    model: &str,
+    lan: bool,
+) -> ServiceResult<String> {
+    let args = daemon_start_args(data_dir, port, provider, model, lan)?;
+    Ok(format!("zero-daemon {}", args.join(" ")))
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -1693,5 +1900,122 @@ mod tests {
             production.contains("ServiceManager"),
             "the manager seam must be documented"
         );
+    }
+
+    // ---- zero-daemon lifecycle (T-PUB-01) ----
+
+    fn heartbeat_file(dir: &std::path::Path, beat: &str) {
+        std::fs::write(daemon_heartbeat_path(dir), beat).expect("heartbeat");
+    }
+
+    fn sample_beat() -> String {
+        serde_json::json!({
+            "pid": 4242,
+            "port": 4173,
+            "bind": "127.0.0.1",
+            "provider": "scripted",
+            "model": "scripted-1",
+            "state": "running",
+            "ts_ms": 1_000,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_daemon_lifecycle_helpers_round_trip_a_heartbeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            read_daemon_heartbeat(dir.path()).expect("no heartbeat yet"),
+            None,
+            "a data directory without a daemon answers None"
+        );
+
+        heartbeat_file(dir.path(), &sample_beat());
+        let beat = read_daemon_heartbeat(dir.path())
+            .expect("the heartbeat parses")
+            .expect("and is present");
+        assert_eq!(beat.pid, 4242);
+        assert_eq!(beat.port, 4173);
+        assert_eq!(beat.provider, "scripted");
+        assert_eq!(beat.state, "running");
+        assert!(beat.is_running(1_000 + 5_000));
+        assert!(
+            !beat.is_running(1_000 + HEARTBEAT_FRESH_MS + 1),
+            "a stale heartbeat is not running"
+        );
+        assert!(
+            !DaemonHeartbeat {
+                state: "stopped".into(),
+                ..beat.clone()
+            }
+            .is_running(1_000),
+            "a stopped heartbeat is not running"
+        );
+    }
+
+    #[test]
+    fn a_malformed_or_oversized_heartbeat_is_a_typed_refusal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        heartbeat_file(dir.path(), "not json at all");
+        let error = read_daemon_heartbeat(dir.path()).expect_err("malformed");
+        assert_eq!(error.kind(), ServiceErrorKind::SpecInvalid);
+
+        let big = format!("{}{}", " ".repeat(MAX_HEARTBEAT_BYTES as usize + 1), "}");
+        heartbeat_file(dir.path(), &big);
+        let error = read_daemon_heartbeat(dir.path()).expect_err("oversized");
+        assert_eq!(error.kind(), ServiceErrorKind::LimitExceeded);
+    }
+
+    #[test]
+    fn start_args_validate_the_provider_model_and_lan_opt_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args =
+            daemon_start_args(dir.path(), 4173, "scripted", "scripted-1", false).expect("args");
+        assert_eq!(
+            args,
+            vec![
+                "--data-dir".to_string(),
+                dir.path().to_string_lossy().into_owned(),
+                "--port".to_string(),
+                "4173".to_string(),
+                "--provider".to_string(),
+                "scripted".to_string(),
+                "--model".to_string(),
+                "scripted-1".to_string(),
+            ]
+        );
+        let lan_args =
+            daemon_start_args(dir.path(), 0, "scripted", "scripted-1", true).expect("lan args");
+        assert_eq!(lan_args.last().map(String::as_str), Some("--lan"));
+
+        let bogus = daemon_start_args(dir.path(), 0, "ollama", "x", false)
+            .expect_err("an unknown provider is refused");
+        assert_eq!(bogus.kind(), ServiceErrorKind::SpecInvalid);
+
+        let paid = daemon_start_args(dir.path(), 0, "opencode-serve", "claude-sonnet-4", false)
+            .expect_err("a paid model cannot ride the gated path");
+        assert_eq!(paid.kind(), ServiceErrorKind::SpecInvalid);
+
+        let command = render_daemon_start_command(dir.path(), 4173, "scripted", "scripted-1", false)
+            .expect("command");
+        assert!(command.starts_with("zero-daemon --data-dir"), "{command}");
+        assert!(command.contains("--provider scripted"), "{command}");
+
+        assert_eq!(
+            default_daemon_model("scripted").expect("default"),
+            "scripted-1"
+        );
+        let free = default_daemon_model("opencode-serve").expect("a free model");
+        assert!(zero_model::free_model_ids().contains(&free));
+        assert!(validate_daemon_provider("opencode-serve").is_ok());
+        assert!(validate_daemon_provider("nope").is_err());
+    }
+
+    #[test]
+    fn writing_the_stop_file_is_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_daemon_stop(dir.path()).expect("the stop file is written");
+        assert!(daemon_stop_path(dir.path()).exists());
+        write_daemon_stop(dir.path()).expect("writing it again is fine");
     }
 }

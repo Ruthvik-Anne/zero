@@ -6,3 +6,16 @@
 /old/
 __pycache__/
 *.pyc
+
+# cargo-mutants reports
+/mutants.out
+
+# Android build outputs (Gradle state is machine-local and might be locked)
+/android/.gradle/
+/android/.kotlin/
+/android/build/
+/android/*/build/
+/android/local.properties
+
+# the daemon's loopback self-test scratch dir (created in cwd without --data-dir)
+/.zero-daemon/

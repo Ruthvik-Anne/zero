@@ -13,7 +13,11 @@ zero-types = { workspace = true }
 zero-store = { workspace = true }
 zero-agent = { workspace = true }
 zero-model = { workspace = true }
+zero-secrets = { workspace = true }
 zero-policy = { workspace = true }
+# zero doctor --opencode-serve gate: free models are only usable while an
+# authenticated Halcyon mode is active for the project (PUB-04, HAL-05).
+zero-halcyon = { workspace = true }
 # Uninstall moves user data and config to the OS trash through the shared
 # trash service (T-INST-07, DEL-06/DEL-07) instead of deleting it.
 zero-fs = { workspace = true }

@@ -168,6 +168,11 @@ pub struct Source {
     pub url: String,
     /// Date the source was checked, `YYYY-MM-DD`.
     pub checked_on: String,
+    /// Optional provenance note: data terms, limits, or a scope caveat that
+    /// belongs to the source rather than to one row. Older seeds omit it, so
+    /// the field defaults to `None` and is skipped when serializing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 /// A versioned seed document.
@@ -307,6 +312,33 @@ impl PoolSeed {
                         source.id, source.checked_on
                     ),
                 ));
+            }
+            if let Some(notes) = &source.notes {
+                if notes.trim().is_empty() {
+                    return Err(ZeroError::new(
+                        ErrorCode::InvalidInput,
+                        format!("model seed source {:?} has empty notes", source.id),
+                    ));
+                }
+                if notes.len() > 512 {
+                    return Err(ZeroError::new(
+                        ErrorCode::LimitExceeded,
+                        format!(
+                            "model seed source {:?} notes are {} bytes; the bound is 512",
+                            source.id,
+                            notes.len()
+                        ),
+                    ));
+                }
+                if notes.chars().any(char::is_control) {
+                    return Err(ZeroError::new(
+                        ErrorCode::InvalidInput,
+                        format!(
+                            "model seed source {:?} notes contain a control character",
+                            source.id
+                        ),
+                    ));
+                }
             }
             if !source_ids.insert(source.id.as_str()) {
                 return Err(ZeroError::new(
@@ -514,10 +546,10 @@ mod tests {
         let seed = seed_default();
         assert_eq!(seed.schema_version, SEED_SCHEMA_VERSION);
         assert!(seed.table_version >= 1);
-        assert_eq!(seed.checked_on, "2026-11-25");
+        assert_eq!(seed.checked_on, "2026-11-26");
         assert!(
-            (6..=10).contains(&seed.models.len()),
-            "the seed has {} models; the task asks for 6-10 representative models",
+            seed.models.len() >= 6,
+            "the seed has {} models; T-MDL-01 asks for at least 6 representative models",
             seed.models.len()
         );
         assert!(seed.sources.len() >= seed.models.len(), "each model needs provenance");
@@ -776,5 +808,132 @@ mod tests {
                 model.model
             );
         }
+    }
+
+    #[test]
+    fn opencode_free_models_load_with_zero_cost_and_sourced_notes() {
+        let seed = seed_default();
+        let free: Vec<&ModelEntry> = seed
+            .models
+            .iter()
+            .filter(|model| model.provider == "opencode")
+            .collect();
+        assert!(
+            free.len() >= 6,
+            "the seed has {} OpenCode models; the free catalogue is larger",
+            free.len()
+        );
+
+        for required in [
+            "big-pickle",
+            "deepseek-v4.1-flash-free",
+            "mimo-v2.6-flash-free",
+            "nemotron-3.5-lightning-free",
+            "nemotron-3.5-super-vl-free",
+        ] {
+            assert!(
+                free.iter().any(|model| model.model == required),
+                "the documented free model {required} is missing"
+            );
+        }
+
+        for entry in &free {
+            assert_eq!(entry.cost.input_micros_per_mtok, 0, "{} is not free", entry.model);
+            assert_eq!(entry.cost.output_micros_per_mtok, 0, "{} is not free", entry.model);
+            assert_eq!(entry.cost.combined_micros_per_mtok(), 0);
+            assert_eq!(entry.to_pool_model().tier, 0, "a free route is tier 0");
+            assert!(entry.availability.servable(), "{} is not servable", entry.model);
+            assert!(!entry.availability.deprecated);
+            assert!(
+                !entry.availability.local_only,
+                "OpenCode is a remote provider, not a local runtime"
+            );
+
+            let source = &seed.sources[entry.source_ref];
+            assert!(
+                source.url.starts_with("https://opencode.ai/"),
+                "{} cites {:?}",
+                entry.model,
+                source.url
+            );
+            assert_eq!(source.checked_on, "2026-11-26");
+            let notes = source
+                .notes
+                .as_deref()
+                .unwrap_or_else(|| panic!("{} has no source notes", entry.model));
+            assert!(
+                notes.contains("daily request limits"),
+                "{} notes must mention free-tier limits",
+                entry.model
+            );
+            assert!(
+                notes.to_lowercase().contains("data"),
+                "{} notes must mention data terms",
+                entry.model
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_free_models_are_selectable_for_a_low_floor_class() {
+        let seed = seed_default();
+        let free: Vec<ModelEntry> = seed
+            .models
+            .iter()
+            .filter(|model| model.provider == "opencode")
+            .cloned()
+            .collect();
+        let floor = classify::floor_for(WorkClass::Summarize);
+        let eligible = free
+            .iter()
+            .filter(|model| classify::meets(&model.grades, &floor).ok)
+            .count();
+        assert!(
+            eligible > 0,
+            "no OpenCode free model clears the summarize floor, so the free tier cannot serve a low-floor class"
+        );
+
+        let pool = router::Pool::new(
+            free.iter()
+                .map(ModelEntry::to_pool_model)
+                .collect::<Vec<_>>(),
+        )
+        .expect("the OpenCode free rows form a valid pool");
+        let classification = classify::classify(&TaskSignals {
+            text: "summarize this thread".to_owned(),
+            ..TaskSignals::default()
+        });
+        assert_eq!(classification.class, WorkClass::Summarize);
+        let decision = router::route(
+            &pool,
+            &classification,
+            &Overrides::default(),
+            None,
+            1_000,
+        )
+        .expect("a free model clears the summarize floor");
+        assert_eq!(decision.chosen.provider, "opencode");
+        assert_eq!(decision.chosen.tier, 0);
+    }
+
+    #[test]
+    fn source_notes_are_optional_and_bounded() {
+        let mut seed = seed_default();
+        let index = seed
+            .models
+            .iter()
+            .find(|model| model.provider == "opencode")
+            .expect("an OpenCode row exists")
+            .source_ref;
+
+        seed.sources[index].notes = Some("   ".to_owned());
+        assert!(seed.validate().is_err(), "blank notes are refused");
+
+        seed.sources[index].notes = Some("x".repeat(513));
+        let error = seed.validate().expect_err("notes are bounded");
+        assert_eq!(error.code(), ErrorCode::LimitExceeded);
+
+        seed.sources[index].notes = None;
+        seed.validate().expect("notes are optional for older seeds");
     }
 }

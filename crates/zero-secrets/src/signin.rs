@@ -597,6 +597,10 @@ impl LoopbackListener {
     }
 
     fn handle(&self, mut stream: TcpStream, expected_state: &str) -> Result<Callback> {
+        // On Windows an accepted socket inherits the listener's non-blocking
+        // flag, so a read would return `WouldBlock` before the request arrives.
+        // Put the connection back into blocking mode and bound the wait.
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 1024];
@@ -1020,6 +1024,10 @@ mod tests {
         let port = listener.port();
         let callback = std::thread::spawn(move || {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            // The host may accept before the request bytes arrive. A Windows
+            // accepted socket inherits non-blocking mode from the listener, so
+            // this delay is also the regression test for that bug.
+            std::thread::sleep(std::time::Duration::from_millis(50));
             write!(
                 stream,
                 "GET /auth/callback?code=auth-code&state={expected_state}&client_id=oaiapp_123&scope=openid%20chatgpt.tokens.use.direct HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
@@ -1238,4 +1246,5 @@ mod tests {
         server.join().unwrap();
         assert_eq!(tokens.access_token, "loopback");
     }
+
 }

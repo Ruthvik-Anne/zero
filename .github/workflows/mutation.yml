@@ -1,0 +1,58 @@
+name: mutation
+
+# Mutation testing asks whether the tests actually depend on the code's
+# behaviour: cargo-mutants injects a bug and a test must fail. A surviving
+# mutant is a weak test (or an equivalent mutant recorded in
+# docs/mutation-testing.md), so this workflow fails on any missed mutant.
+#
+# It is deliberately not on every push: a full run rebuilds the crate once per
+# mutant. It runs weekly, on demand, and on pushes that touch the mutation
+# configuration or the audited crates.
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+  push:
+    branches: ["ci/**", "main"]
+    paths:
+      - ".cargo/mutants.toml"
+      - ".github/workflows/mutation.yml"
+      - "crates/zero-secrets/src/**"
+      - "crates/zero-policy/src/**"
+      - "crates/zero-model/src/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: mutants (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [zero-secrets, zero-policy, zero-model]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mutation
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - name: Run mutation tests
+        run: cargo mutants -p "${{ matrix.package }}" --no-shuffle --output "mutants.out"
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-${{ matrix.package }}
+          path: mutants.out
+          if-no-files-found: ignore

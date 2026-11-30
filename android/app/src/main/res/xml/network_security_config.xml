@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Zero has no HTTP endpoint: the mesh client speaks UDP datagrams only,
+         and this file cannot affect UDP. The base policy still refuses cleartext
+         for any accidental HTTP use. Loopback and the emulator host alias are
+         opted back in for local diagnostics; no public host is ever cleartext. -->
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>
