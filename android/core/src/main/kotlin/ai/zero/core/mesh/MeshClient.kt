@@ -658,6 +658,9 @@ class MeshClient(
     private suspend fun handshake(sock: DatagramSocket, address: InetSocketAddress): HandshakeOutcome {
         val nonceBytes = ByteArray(16).also { random.nextBytes(it) }
         val nonce = nonceBytes.joinToString("") { "%02x".format(it) }
+        // T-PUB-27: offer an ephemeral so the whole session is sealed; the
+        // welcome answers with the host's ephemeral.
+        val eph = MeshSessionSecrets.generate(random)
         val hello = buildJsonObject {
             put("type", "hello")
             put("device_id", identity.deviceId)
@@ -670,6 +673,7 @@ class MeshClient(
             }
             put("nonce", nonce)
             put("protocol", 1)
+            put("eph_pub_b64", eph.publicKeyB64)
         }.toString().toByteArray()
         val deadline = nowMs() + config.handshakeTimeoutMs
         var nextSend = 0L
@@ -703,6 +707,20 @@ class MeshClient(
                             ZeroError.PEER_MISMATCH,
                             "the peer id does not match the paired device",
                         )
+                    }
+                    val serverEph = obj.string("eph_pub_b64")
+                    if (serverEph != null) {
+                        // Derive the same keys the host did, from the answered
+                        // ephemerals and both device ids, and seal every data
+                        // frame from here on.
+                        session = MeshSessionCrypto.derive(
+                            eph,
+                            serverEph,
+                            identity.deviceId,
+                            obj.string("device_id") ?: peerId,
+                        )
+                    } else {
+                        session = null
                     }
                     val epoch = obj.prim("session_epoch")?.toLongOrNull() ?: 0L
                     return HandshakeOutcome.Welcome(peerId, epoch)
@@ -746,7 +764,22 @@ class MeshClient(
                 continue
             }
             lastInbound = nowMs()
-            val frame = MeshFrameCodec.decode(packet.data.copyOf(packet.length)) ?: continue
+            val wire = MeshFrameCodec.decode(packet.data.copyOf(packet.length)) ?: continue
+            // T-PUB-27: a secret frame is opened before anything else touches
+            // it. A failed tag or a replayed nonce is a dropped datagram (the
+            // B-16 fix makes both typed); the host retransmits and the loss
+            // stays transparent.
+            val frame = if (wire.kind == FrameKind.Secret) {
+                val currentSession = session ?: continue
+                val opened = MeshSessionFrames.open(currentSession, MeshSessionRole.Server, wire)
+                if (opened == null) {
+                    droppedEncrypted.incrementAndGet()
+                    continue
+                }
+                opened
+            } else {
+                wire
+            }
             when (frame.kind) {
                 FrameKind.Ack -> {
                     dbg("client ack stream=${frame.streamId} index=${frame.fragmentIndex}")
@@ -765,11 +798,24 @@ class MeshClient(
                 FrameKind.Keepalive -> Unit
                 FrameKind.Close -> throw MeshClosedException("the peer closed the stream")
                 FrameKind.Control -> Unit
+                // Unreachable in practice: secret frames were opened above.
+                // A secret frame with no session is not ours to read.
+                FrameKind.Secret -> continue
             }
         }
     }
 
     private suspend fun sendFrame(sock: DatagramSocket, address: InetSocketAddress, frame: MeshFrame) {
+        val sealed = session?.let { MeshSessionFrames.seal(it, MeshSessionRole.Client, frame) }
+        if (sealed != null) {
+            // The sealed payload grows by a nonce and a tag; the cap moves to
+            // the wire maximum because the fragment plan was made for the
+            // plaintext payload.
+            val bytes = MeshFrameCodec.encode(sealed, MeshWire.MAX_FRAGMENT_BYTES)
+                ?: throw ZeroError(ZeroError.LIMIT_EXCEEDED, "frame does not fit the configured fragment size")
+            sock.send(DatagramPacket(bytes, bytes.size, address))
+            return
+        }
         val cap = if (frame.kind == FrameKind.Control) MeshWire.MAX_FRAGMENT_BYTES else config.fragmentBytes
         val bytes = MeshFrameCodec.encode(frame, cap)
             ?: throw ZeroError(ZeroError.LIMIT_EXCEEDED, "frame does not fit the configured fragment size")
@@ -777,7 +823,8 @@ class MeshClient(
     }
 
     private fun sendBestEffort(sock: DatagramSocket, address: InetSocketAddress, frame: MeshFrame) {
-        val bytes = MeshFrameCodec.encode(frame) ?: return
+        val sealed = session?.let { MeshSessionFrames.seal(it, MeshSessionRole.Client, frame) } ?: frame
+        val bytes = MeshFrameCodec.encode(sealed) ?: return
         sock.send(DatagramPacket(bytes, bytes.size, address))
     }
 
@@ -785,6 +832,20 @@ class MeshClient(
     private fun closeFrame() = MeshFrame(FrameKind.Close, 0, 0, 0, ByteArray(0))
 
     private val reassembler = FrameReassembler()
+
+    /** Per-peer session encryption, set by the handshake when the host answers
+     * an ephemeral (T-PUB-27). `null` means plaintext, e.g. a host that has not
+     * migrated yet. */
+    @Volatile
+    private var session: MeshSessionCrypto? = null
+
+    /** Secret frames dropped for a failed tag, a replay, or a missing session;
+     * the honest counter for the encrypted link (mirrors the Rust carrier's
+     * `decryption_failures`). Retransmission repairs the loss. */
+    private val droppedEncrypted = java.util.concurrent.atomic.AtomicLong(0)
+
+    /** Dropped encrypted frames so far; diagnostics for tests and logs. */
+    fun droppedEncryptedFrames(): Long = droppedEncrypted.get()
 
     private suspend fun sendStream(streamId: Long, payload: ByteArray) {
         val sock = socket ?: throw ZeroError(ZeroError.NOT_CONNECTED, "the mesh socket is not open")

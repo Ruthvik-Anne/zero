@@ -42,7 +42,14 @@ enum class FrameKind(val code: Int) {
     Keepalive(2),
     Close(3),
     /** Handshake / control JSON. Added for the phone <-> Rust mesh listener contract. */
-    Control(4);
+    Control(4),
+    /**
+     * An **encrypted** data fragment (T-PUB-27): the payload is a 12-byte
+     * nonce, ciphertext, and the AEAD tag, exactly as
+     * `zero_mesh::session` seals it. The session layer opens it back into a
+     * `Data` frame before the reassembler sees it.
+     */
+    Secret(5);
 
     companion object {
         fun fromCode(code: Int): FrameKind? = entries.firstOrNull { it.code == code }
@@ -65,6 +72,11 @@ data class MeshFrame(
                 require(totalFragments >= 1) { "a data frame belongs to at least one fragment" }
                 require(fragmentIndex < totalFragments) { "fragment index is outside its stream" }
                 require(payload.isNotEmpty()) { "a data frame needs a payload" }
+            }
+            FrameKind.Secret -> {
+                require(totalFragments >= 1) { "a secret frame belongs to at least one fragment" }
+                require(fragmentIndex < totalFragments) { "fragment index is outside its stream" }
+                require(payload.isNotEmpty()) { "a secret frame needs a payload" }
             }
             FrameKind.Ack -> {
                 require(totalFragments >= 1) { "an ack names the fragment count of its stream" }
@@ -163,6 +175,7 @@ object MeshFrameCodec {
         if (index < 0) return null
         when (kind) {
             FrameKind.Data -> if (total < 1 || index >= total || payloadLen == 0) return null
+            FrameKind.Secret -> if (total < 1 || index >= total || payloadLen == 0) return null
             FrameKind.Ack -> if (total < 1 || index >= total || payloadLen != 0) return null
             FrameKind.Keepalive -> if (index != 0 || total != 0 || payloadLen != 0) return null
             FrameKind.Close -> if (index != 0 || total != 0 || payloadLen != 0) return null

@@ -96,6 +96,66 @@ command a reviewer can re-run; `[-]` entries name what is still open.
 - The 61 partial rows are each named by exactly one M12 task (`T-P12-01`..`13`)
   or an already-open M4/M10/M11 task in `tasks.md`.
 
+## T-PUB-28 — Windows OS-enforced sandbox (partial: Windows done)
+
+- `cargo test -p zero-review sandbox`: 19 green including the five
+  OS-enforcement tests for the production `WindowsJobObjectRunner`:
+  `the_windows_runner_kills_a_memory_bomb_at_the_os_cap` (a 32 MiB
+  `JOB_OBJECT_LIMIT_PROCESS_MEMORY`/`JOB_MEMORY` cap stops an allocation
+  bomb at the OS level), `the_windows_runner_kills_the_job_at_the_deadline`
+  (a 60 s sleeper is killed at 1 s), `the_windows_runner_kills_the_whole_
+  orphan_tree_on_close` (three long-lived grandchildren are reaped by
+  kill-on-close after the run returns), `the_windows_runner_passes_only_
+  the_allowlisted_env` (env_clear + allowlist; a parent-only var never
+  arrives, the baseline PATH does), and `the_windows_runner_runs_a_process_
+  swarm_inside_the_job` (a 20-child swarm runs bounded inside the job).
+- Empirical platform finding (2026-11-30): `JOB_OBJECT_LIMIT_ACTIVE_PROCESS`
+  is **not enforced when the job nests under another job** — which is the
+  normal case under agent harnesses and CI runners. A P/Invoke probe with
+  `ActiveProcessLimit = 2` and a correctly sized
+  `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` (144 bytes) let 10 `cmd` children
+  spawn inside the nested job. The runner still sets the flag for
+  non-nested deployments, adds the job-wide memory cap, and relies on the
+  memory caps + deadline kill + kill-on-close everywhere; the runner's
+  documentation and the swarm test record this honestly.
+
+## T-PUB-27 — mesh session confidentiality (F1; closed both languages)
+
+- Rust: `zero-mesh::session` (X25519 ephemerals in `Hello`/`Welcome`
+  `eph_pub_b64`, HKDF-SHA256 over the shared secret salted with **both device
+  ids**, ChaCha20-Poly1305 over every data fragment with the on-wire frame
+  header as AAD, 64-entry anti-replay window). The carrier translates
+  `KIND_DATA` ↔ `KIND_SECRET` at the send/recv choke point and counts
+  dropped ciphertext in `decryption_failures`; the server ephemeral is
+  cached per client ephemeral so identical hello retries re-derive the same
+  session (B-19).
+- `cargo test -p zero-mesh`: 274 passed, 0 failed — including
+  `the_wire_carries_no_plaintext_and_tampering_replays_fail_closed` (the
+  captured datagram contains no prompt text; a tampered frame fails its
+  tag; a verbatim replay is dropped by the window) and
+  `rpc_over_lossy_and_corrupting_udp_recovers` (drop/duplicate/reorder/
+  corrupt knobs on top of encryption; the tampered ciphertext is counted at
+  the crypto layer and the retransmission still delivers every RPC).
+- `cargo test -p zero-daemon`: 17+2+10+3 green over the encrypted mesh;
+  `zero-daemon --self-test` exits 0.
+- Kotlin mirror: `MeshCrypto.kt` (typed AEAD failures per B-16,
+  `droppedEncryptedFrames()` counter per B-17), `MeshCryptoTest` — 9 green
+  with the shared golden vector
+  (`Q0xJIQAAAAAAAAAA88gmO+…` byte-identical with the Rust
+  `golden_kdf_and_aead_vector`), and `MeshClient` hooks (eph in the hello,
+  derive on the welcome, seal/open at the frame layer). A host that answers
+  no ephemeral keeps the plaintext path for legacy loopback peers.
+- Cross-language proof over the **encrypted** mesh (2026-11-30, Windows
+  host): `:core:test` BUILD SUCCESSFUL — `ZeroMeshdE2eTest` and
+  `ZeroDaemonE2eTest` both PASSED against the real Rust binaries, with
+  `MeshClientTest`'s fake-peer suite (plaintext path) green alongside.
+- Wire bugs the harness caught while building this, all logged as defects
+  and fixed: B-18 (the seal passed the frame header as AAD before updating
+  its length field, so every tag failed server-side), B-19 (the server
+  regenerated its ephemeral per hello retry, skewing keys), B-16/B-17 (the
+  Kotlin side let BouncyCastle's AEAD exception crash the receive loop
+  instead of dropping the frame).
+
 ## Regression gates re-run after the fixes
 
 - `cargo test -p zero-secrets` 57, `-p zero-mesh` 265 + 3 meshd-bin,

@@ -478,6 +478,8 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Windows-only: the DPAPI blob must never contain the raw key bytes.
+    #[cfg(windows)]
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|window| window == needle)
     }

@@ -23,11 +23,23 @@ still being built says so instead of claiming protection it does not have.
 - Token single-use is enforced by the endpoint; replay of a spent token is
   refused. Status: **implemented and tested** (`zero-mesh` mesh endpoint tests,
   `zero-meshd --self-test`).
-- Finding **F1 (open, medium)**: the token travels in the QR and then on the LAN
-  in the clear; the UDP payload is plaintext until mesh crypto (X25519 + HKDF +
-  ChaCha20-Poly1305 as designed in the transfer layer) is applied to session
-  frames. Mitigation today: loopback by default, `--lan` is explicit. Owner: mesh
-  crypto task (see `docs/decisions/0002-mesh-transport.md`).
+- Finding **F1 (closed, 2026-11-30)**: the Rust endpoints now seal
+  every session frame. The handshake carries one X25519 ephemeral per side
+  (`Hello`/`Welcome` `eph_pub_b64`); HKDF-SHA256 derives two direction keys
+  bound to **both device ids** (`zero-mesh::session`), and every data fragment
+  travels as a `KIND_SECRET` ChaCha20-Poly1305 frame whose AEAD additional data
+  is the frame header (no stream/index/length splicing). A 64-entry
+  anti-replay window rejects duplicated or stale nonces; tampered frames fail
+  the tag. The server ephemeral is cached per client ephemeral, so hello
+  retries re-derive the same session instead of skewing keys. The Kotlin
+  client (`MeshCrypto.kt`) implements the mirror with a shared golden vector,
+  so Android↔host traffic is encrypted too. Evidence: `zero-mesh` 274 tests
+  including `the_wire_carries_no_plaintext_and_tampering_replays_fail_closed`
+  and the lossy/corrupting RPC recovery under encryption; both cross-language
+  E2E suites (`ZeroMeshdE2eTest`, `ZeroDaemonE2eTest`) green over the
+  encrypted mesh. Still in the clear by design: hello/welcome/denied control
+  frames and ack/keepalive/close metadata (stream ids and fragment indexes,
+  never prompt or transcript content).
 
 ## D2 Device approval authority
 
@@ -108,18 +120,22 @@ still being built says so instead of claiming protection it does not have.
   `scripts/mutation.*`, `mutation.yml` CI). The baseline already exposed a real
   Windows bug (accepted callback sockets inherit non-blocking mode from the
   listener, `os error 10035`) and two surviving mutants in `zero-secrets`, all
-  fixed with regression tests. Status: **gate in place; full 222-mutant run in
-  flight**; results will be recorded in `docs/mutation-testing.md`.
+  fixed with regression tests. Run 4 (2026-11-30, Windows host): 218 mutants,
+  202 caught, 12 unviable, **4 missed, 0 timeouts**; one missed mutant is the
+  accepted `PROTECT_FLAGS` equivalent, the other three are `#[cfg(unix)]` code
+  unobservable on a Windows host with the ubuntu-latest mutation run as the
+  adjudicator. Full policy, equivalent table, and results live in
+  `docs/mutation-testing.md`.
 
 ## Summary
 
 | Finding | Severity | Status |
 |---|---|---|
-| F1 plaintext UDP payloads | medium | open — mesh crypto is the next task |
+| F1 plaintext UDP payloads | medium | **closed (2026-11-30)** — both languages encrypt every session frame (X25519+HKDF+ChaCha20-Poly1305, replay window, header AAD, shared golden vector); both cross-language E2E suites pass over the encrypted mesh |
 | F2 phone is not the approval authority | low | accepted by design, documented |
-| F3 Linux/macOS key backends | medium | open — T-PUB-06 |
+| F3 Linux/macOS key backends + OS sandbox | medium | open — DPAPI is done; TPM/systemd-creds/Keychain and the Linux bwrap runner remain (T-PUB-28). The Windows Job Object runner is implemented and OS-verified: memory caps, deadline kill, kill-on-close of the whole tree; the active-process limit is documented as unenforced under nested jobs |
 | F4 no device/instrumented run yet | low | open — T-PUB-03 device pass |
-| F5 free-model data terms | informational | accepted; recorded per model |
+| F5 free-model data terms | informational | accepted; opt-in recorded 2026-11-30, one live free-model turn succeeded (`docs/opencode-serve.md`) |
 | F6 production keys missing | blocker (publishing) | open — release owner must mint keys offline |
 
 No remote-code-execution or auth-bypass finding is open in the reviewed scope.

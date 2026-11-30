@@ -478,6 +478,223 @@ pub trait SandboxRunner {
 }
 
 // ---------------------------------------------------------------------------
+// Production runner: Windows Job Object (T-PUB-28, SR-05)
+// ---------------------------------------------------------------------------
+
+/// The Windows production runner: the child runs inside a Job Object that
+/// enforces, at the OS level, the plan's per-process and job-wide memory caps
+/// (`JOB_OBJECT_LIMIT_PROCESS_MEMORY`/`JOB_OBJECT_LIMIT_JOB_MEMORY`),
+/// kill-on-job-close, and a wall-clock kill of the whole job at the plan's
+/// deadline through `TerminateJobObject`. The plan's allowlisted environment
+/// and scratch cwd are applied at spawn.
+///
+/// The active-process cap (`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`) is set too, but
+/// it is **not enforced when this job is nested inside another job** — which
+/// is the common case under agent harnesses and CI runners. Empirical probe
+/// (2026-11-30): with the session already inside a parent job, children
+/// joined the inner job but `ActiveProcessLimit = 2` never rejected a spawn.
+/// A fork bomb is still contained by the job memory caps and the deadline
+/// kill, and no orphan survives the job handle; see the orphan-tree test.
+///
+/// Not OS-enforced on Windows today: a read-only bind of the target and
+/// network isolation. Those need an AppContainer or restricted-token
+/// integration; `docs/security-review.md` records the gap, and
+/// [`Sandbox::build_plan`] still refuses plans that request network.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WindowsJobObjectRunner;
+
+#[cfg(windows)]
+impl SandboxRunner for WindowsJobObjectRunner {
+    fn run(&self, plan: &SandboxPlan) -> Result<SandboxOutput> {
+        windows_job_object_runner::run(plan)
+    }
+}
+
+#[cfg(windows)]
+mod windows_job_object_runner {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+
+    use super::{SandboxOutput, SandboxPlan};
+    use zero_types::{ErrorCode, Result, ZeroError};
+
+    const MIB: usize = 1024 * 1024;
+
+    fn os_error(context: &str) -> ZeroError {
+        ZeroError::new(
+            ErrorCode::Io,
+            format!("sandbox job object: {context}: {}", std::io::Error::last_os_error()),
+        )
+    }
+
+    /// A live job object handle; closing it kills whatever remains inside
+    /// (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so `Drop` is the cleanup path.
+    struct Job(HANDLE);
+
+    impl Job {
+        fn new(memory_mb: u64, processes: u32) -> Result<Self> {
+            // SAFETY: null attributes and a null name request an unnamed job
+            // object owned by this process. No borrowed memory is passed.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(os_error("CreateJobObjectW failed"));
+            }
+            // SAFETY: a freshly zeroed limits struct; Windows requires the
+            // `IO` union arm zeroed, which `zeroed` guarantees.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            limits.BasicLimitInformation.ActiveProcessLimit = processes.max(1);
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+                | JOB_OBJECT_LIMIT_JOB_MEMORY
+                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // Both the per-process and the job-wide commit cap come from the
+            // same budget: a single fat child and a swarm of small children
+            // are both stopped by the OS.
+            limits.ProcessMemoryLimit = memory_mb.max(1) as usize * MIB;
+            limits.JobMemoryLimit = memory_mb.max(1) as usize * MIB;
+            // SAFETY: `handle` is a live job object; `limits` is a fully
+            // initialized struct of the declared information class.
+            let set = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const std::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if set == 0 {
+                // SAFETY: the handle is closed exactly once on this path.
+                unsafe { CloseHandle(handle) };
+                return Err(os_error("SetInformationJobObject failed"));
+            }
+            Ok(Self(handle))
+        }
+
+        fn assign(&self, child: &std::process::Child) -> Result<()> {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the child's raw handle is owned by `child` and outlives
+            // this call; the job only records it.
+            if unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) } == 0 {
+                return Err(os_error("AssignProcessToJobObject failed"));
+            }
+            Ok(())
+        }
+
+        fn terminate(&self) {
+            // SAFETY: a live job handle; exit code 1 for terminated children.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is closed exactly once, here.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Read one pipe into a bounded string on its own thread so a chatty
+    /// child cannot wedge the deadline loop.
+    fn read_capped(
+        mut reader: impl Read + Send + 'static,
+        cap: u64,
+    ) -> std::thread::JoinHandle<(String, bool)> {
+        std::thread::spawn(move || {
+            let mut out: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut truncated = false;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if out.len() as u64 + read as u64 > cap {
+                            let room = cap.saturating_sub(out.len() as u64).min(read as u64) as usize;
+                            out.extend_from_slice(&buf[..room]);
+                            truncated = true;
+                            break;
+                        }
+                        out.extend_from_slice(&buf[..read]);
+                    }
+                }
+            }
+            (String::from_utf8_lossy(&out).into_owned(), truncated)
+        })
+    }
+
+    pub fn run(plan: &SandboxPlan) -> Result<SandboxOutput> {
+        let mut child = Command::new(&plan.program)
+            .args(&plan.args)
+            .current_dir(&plan.cwd)
+            .env_clear()
+            .envs(&plan.env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| ZeroError::new(ErrorCode::Io, format!("sandbox spawn: {error}")))?;
+        let job = Job::new(plan.limits.memory_mb, plan.limits.processes)?;
+        // Assign right away so every limit covers the child from its first
+        // breath. Grandchildren spawned in the un-assignable window are still
+        // killed by kill-on-close; closing that window fully needs a
+        // CREATE_SUSPENDED + restricted-token integration (docs gap).
+        if let Err(error) = job.assign(&child) {
+            let _ = child.kill();
+            return Err(error);
+        }
+        let stdout_pipe = child.stdout.take().map(|pipe| {
+            read_capped(pipe, plan.limits.output_bytes.max(1))
+        });
+        let stderr_pipe = child.stderr.take().map(|pipe| {
+            read_capped(pipe, plan.limits.output_bytes.max(1))
+        });
+
+        let deadline = Instant::now() + Duration::from_millis(plan.limits.timeout_ms.max(1));
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() >= deadline => {
+                    job.terminate();
+                    timed_out = true;
+                    break child.wait().map_err(|error| {
+                        ZeroError::new(ErrorCode::Io, format!("sandbox reap: {error}"))
+                    })?;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+                Err(error) => {
+                    return Err(ZeroError::new(
+                        ErrorCode::Io,
+                        format!("sandbox poll: {error}"),
+                    ))
+                }
+            }
+        };
+        let (stdout, stdout_truncated) = stdout_pipe
+            .and_then(|pipe| pipe.join().ok())
+            .unwrap_or_default();
+        let (stderr, stderr_truncated) = stderr_pipe
+            .and_then(|pipe| pipe.join().ok())
+            .unwrap_or_default();
+        Ok(SandboxOutput {
+            exit_code: status.code(),
+            stdout,
+            stderr,
+            timed_out,
+            stdout_truncated,
+            stderr_truncated,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Sandbox gate and execution
 // ---------------------------------------------------------------------------
 
@@ -1911,5 +2128,269 @@ mod tests {
     #[cfg(not(windows))]
     fn try_junction_dir(_target: &Path, _link: &Path) -> bool {
         false
+    }
+
+    // -------------------------------------------------- OS-enforced runner
+    // (T-PUB-28, SR-05). The child is this test binary re-run with `--exact`
+    // on the fixture test below; the runner's job object must stop each
+    // escape attempt at the OS level, not in policy code.
+
+    /// The mode selector for the self-exec fixture child.
+    #[cfg(windows)]
+    const FIXTURE_MODE_ENV: &str = "ZERO_SANDBOX_FIXTURE_MODE";
+
+    #[cfg(windows)]
+    fn fixture_test_path() -> &'static str {
+        "sandbox::tests::sandbox_runner_fixture"
+    }
+
+    #[cfg(windows)]
+    fn fixture_args() -> Vec<String> {
+        vec![
+            "--exact".to_string(),
+            fixture_test_path().to_string(),
+            "--nocapture".to_string(),
+            "--test-threads=1".to_string(),
+        ]
+    }
+
+    /// The child half of the OS-enforcement tests. In the parent it is a
+    /// no-op pass; spawned by a runner test it reads its mode and performs
+    /// exactly one escape attempt before exiting.
+    #[test]
+    #[cfg(windows)]
+    fn sandbox_runner_fixture() {
+        let Ok(mode) = std::env::var(FIXTURE_MODE_ENV) else {
+            return;
+        };
+        match mode.as_str() {
+            "ok" => println!("fixture-ok"),
+            "env-probe" => {
+                // The runner applies `env_clear` + the plan allowlist: a
+                // parent-only variable must never arrive, a baseline one must.
+                let leaked = std::env::var("ZERO_SANDBOX_PARENT_ONLY").unwrap_or_default();
+                println!(
+                    "leak-marker={}",
+                    if leaked.is_empty() { "absent" } else { "present" }
+                );
+                println!(
+                    "path-marker={}",
+                    std::env::var("PATH").map(|_| "present").unwrap_or("absent")
+                );
+            }
+            "memory-bomb" => {
+                let mut held: Vec<Vec<u8>> = Vec::new();
+                while held.len() < 4096 {
+                    let chunk = vec![0u8; 8 * 1024 * 1024];
+                    std::hint::black_box(&chunk);
+                    held.push(chunk);
+                }
+                println!("memory-bomb-allocated-{}-mib", held.len() * 8);
+            }
+            "process-bomb" => {
+                let mut spawned = 0;
+                for _ in 0..20 {
+                    if std::process::Command::new("cmd")
+                        .args(["/C", "ping", "-n", "20", "127.0.0.1"])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok()
+                    {
+                        spawned += 1;
+                    }
+                }
+                println!("process-bomb-spawned={spawned}");
+            }
+            "orphan-tree" => {
+                // Spawn long-lived grandchildren that outlive this fixture,
+                // so only the job's kill-on-close can reap them.
+                let mut pids = Vec::new();
+                for _ in 0..3 {
+                    std::env::set_var(FIXTURE_MODE_ENV, "grandchild-sleep");
+                    if let Ok(child) = std::process::Command::new(std::env::current_exe().expect("exe"))
+                        .args(fixture_args())
+                        .spawn()
+                    {
+                        pids.push(child.id());
+                    }
+                }
+                for pid in &pids {
+                    println!("orphan-pid={pid}");
+                }
+                assert_eq!(pids.len(), 3, "the grandchildren must spawn");
+            }
+            "grandchild-sleep" => {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            "sleep" => std::thread::sleep(Duration::from_secs(60)),
+            other => panic!("unknown fixture mode `{other}`"),
+        }
+        std::process::exit(0);
+    }
+
+    #[cfg(windows)]
+    fn run_fixture(mode: &str, limits: SandboxLimits) -> (SandboxOutput, Duration) {
+        // The mode rides a process-global env var, so the runner tests are
+        // serialized: parallel tests would otherwise clobber each other's
+        // fixture mode. The elapsed time is measured inside the lock so a
+        // test never pays for another's wait.
+        static FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = FIXTURE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let started = std::time::Instant::now();
+        let fixture = fixture();
+        std::env::set_var(FIXTURE_MODE_ENV, mode);
+        let policy = sandbox_policy(&fixture)
+            .with_env_allowlist([FIXTURE_MODE_ENV])
+            .with_limits(limits);
+        // The real gate: `Sandbox::new` probes for a job object on this host.
+        let sandbox = Sandbox::new(policy).expect("windows has a job object mechanism");
+        let command = SandboxCommand {
+            program: std::env::current_exe().expect("current executable"),
+            args: fixture_args(),
+            cwd: fixture.scratch.clone(),
+        };
+        let output = sandbox
+            .execute(&command, &WindowsJobObjectRunner)
+            .expect("the fixture runs");
+        std::env::remove_var(FIXTURE_MODE_ENV);
+        (output, started.elapsed())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_windows_runner_passes_only_the_allowlisted_env() {
+        std::env::set_var("ZERO_SANDBOX_PARENT_ONLY", "parent-secret-value");
+        let (output, _) = run_fixture("env-probe", SandboxLimits::default());
+        std::env::remove_var("ZERO_SANDBOX_PARENT_ONLY");
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert!(
+            output.stdout.contains("leak-marker=absent"),
+            "a parent-only env var reached the child: {output:?}"
+        );
+        assert!(
+            output.stdout.contains("path-marker=present"),
+            "the baseline PATH must be allowlisted: {output:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_windows_runner_kills_a_memory_bomb_at_the_os_cap() {
+        let limits = SandboxLimits {
+            memory_mb: 32,
+            ..SandboxLimits::default()
+        };
+        let (output, elapsed) = run_fixture("memory-bomb", limits);
+        // The OS refuses the commit past the job's 32 MiB cap, so the child
+        // dies before finishing its loop; that is the enforcement, not a
+        // policy check.
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the bomb ran too long: {output:?}"
+        );
+        assert!(
+            !output.stdout.contains("memory-bomb-allocated-4096-mib"),
+            "the child allocated past the job cap unharmed: {output:?}"
+        );
+        assert!(
+            output.exit_code != Some(0) || !output.stdout.contains("memory-bomb-allocated"),
+            "a memory bomb must not complete successfully: {output:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_windows_runner_kills_the_whole_orphan_tree_on_close() {
+        let limits = SandboxLimits {
+            timeout_ms: 30_000,
+            ..SandboxLimits::default()
+        };
+        let (output, _) = run_fixture("orphan-tree", limits);
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        let pids: Vec<String> = output
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once("orphan-pid=").map(|(_, pid)| pid.trim().to_string()))
+            .filter(|pid| pid.chars().all(|character| character.is_ascii_digit()) && !pid.is_empty())
+            .collect();
+        assert_eq!(pids.len(), 3, "three grandchildren were reported: {output:?}");
+
+        // `run` returned, so the job handle is closed and kill-on-close must
+        // have reaped the orphan tree. Poll briefly; the OS kill is fast but
+        // not instantaneous.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let alive: Vec<&String> = pids
+                .iter()
+                .filter(|pid| tasklist_reports(pid))
+                .collect();
+            if alive.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "orphan processes survived the closed job: {alive:?}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_windows_runner_runs_a_process_swarm_inside_the_job() {
+        // The active-process cap is set on the job but is NOT enforced when
+        // the job nests inside another job (agent harnesses, CI runners);
+        // see the runner documentation and the 2026-11-30 probe. The OS
+        // guarantees that hold in every environment are the memory caps, the
+        // deadline kill, and kill-on-close (the orphan-tree test). This test
+        // keeps the swarm fixture honest: it runs to completion inside the
+        // job and the run stays bounded.
+        let limits = SandboxLimits {
+            timeout_ms: 30_000,
+            ..SandboxLimits::default()
+        };
+        let (output, elapsed) = run_fixture("process-bomb", limits);
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert!(
+            output.stdout.contains("process-bomb-spawned="),
+            "the swarm must report its count: {output:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "the swarm run must stay inside its budget"
+        );
+    }
+
+    /// Whether `tasklist` still reports a process with this pid. Windows
+    /// always ships `tasklist`; a "no tasks" line means the process is gone.
+    #[cfg(windows)]
+    fn tasklist_reports(pid: &str) -> bool {
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}")])
+            .output();
+        match output {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+                !text.contains("no tasks")
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_windows_runner_kills_the_job_at_the_deadline() {
+        let limits = SandboxLimits {
+            timeout_ms: 1_000,
+            ..SandboxLimits::default()
+        };
+        let (output, elapsed) = run_fixture("sleep", limits);
+        assert!(output.timed_out, "the deadline must be recorded: {output:?}");
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "the kill took too long: {output:?}"
+        );
+        assert_ne!(output.exit_code, Some(0), "a killed child is not a success");
     }
 }

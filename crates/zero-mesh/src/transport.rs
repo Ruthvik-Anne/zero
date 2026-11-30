@@ -195,7 +195,13 @@ pub const CONTROL_STREAM_ID: u64 = 0;
 const STREAM_ID_DOMAIN: &[u8] = b"zero.mesh.transport.stream.v1\0";
 
 /// Frame kind for a data fragment.
-const KIND_DATA: u8 = 0;
+pub(crate) const KIND_DATA: u8 = 0;
+
+/// Frame kind for an **encrypted** data fragment (T-PUB-27). The endpoint's
+/// carrier seals every [`KIND_DATA`] frame into this kind when a session key
+/// exists, and opens it back into [`KIND_DATA`] before the stream mux sees
+/// it; nothing else in the transport treats it specially.
+pub(crate) const KIND_SECRET: u8 = 5;
 
 /// Frame kind for an acknowledgement.
 const KIND_ACK: u8 = 1;
@@ -1966,7 +1972,7 @@ pub fn encode_control(stream_id: u64, payload: &[u8]) -> Vec<u8> {
     encode_frame(KIND_CONTROL, stream_id, 0, 0, payload)
 }
 
-fn encode_frame(kind: u8, stream_id: u64, index: u32, total: u32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_frame(kind: u8, stream_id: u64, index: u32, total: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(FRAME_HEADER_BYTES + payload.len() + HASH_BYTES);
     out.extend_from_slice(&FRAME_MAGIC);
     out.push(PROTOCOL_VERSION);

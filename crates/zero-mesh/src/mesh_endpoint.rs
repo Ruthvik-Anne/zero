@@ -54,7 +54,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::identity::{device_id_for, JoinPayload, JoinToken, KeyPair, Membership};
+use crate::session::{Role, SessionCrypto, SessionSecrets};
 use crate::transport::{
+    // T-PUB-27: the data-frame kinds the carrier translates between.
+    KIND_DATA, KIND_SECRET,
     decode_frame, encode_control, DatagramIo, Frame, PeerId, StreamConfig, StreamError, StreamMux,
     TransferStats, CONTROL_STREAM_ID, FRAME_HEADER_BYTES, HASH_BYTES, MAX_FRAGMENT_BYTES,
 };
@@ -283,6 +286,11 @@ pub enum MeshControl {
         nonce: String,
         /// Control protocol version.
         protocol: u16,
+        /// The client's ephemeral X25519 public key, base64 (T-PUB-27). A
+        /// hello without it pairs in plaintext; a hello with it expects the
+        /// session key in the welcome's own ephemeral.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eph_pub_b64: Option<String>,
     },
     /// Server welcome.
     Welcome {
@@ -296,6 +304,11 @@ pub enum MeshControl {
         protocol: u16,
         /// The server's peer id.
         peer_id: String,
+        /// The server's ephemeral X25519 public key, base64. Present exactly
+        /// when the hello carried one; both sides derive the session keys from
+        /// the two ephemerals and the two device ids.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        eph_pub_b64: Option<String>,
     },
     /// Server refusal with a clear next step.
     Denied {
@@ -489,6 +502,13 @@ pub struct UdpCarrier {
     routes: BTreeMap<PeerId, SocketAddr>,
     names: BTreeMap<SocketAddr, PeerId>,
     held: VecDeque<(PeerId, Vec<u8>)>,
+    /// Per-peer session encryption (T-PUB-27). A peer with an entry sends and
+    /// receives only encrypted data frames; peers without an entry (for
+    /// example a client that did not offer an ephemeral) stay plaintext.
+    sessions: BTreeMap<PeerId, PeerSession>,
+    /// Frames dropped because their ciphertext failed authentication, their
+    /// nonce failed the replay window, or their envelope was malformed.
+    decryption_failures: u64,
     sends: u64,
     received: u64,
     dropped: u64,
@@ -499,6 +519,19 @@ pub struct UdpCarrier {
     corrupt_every: u32,
     corrupt_once: bool,
     reorder_every: u32,
+}
+
+/// One peer's session state: the derived keys and which side of the handshake
+/// this endpoint is. The Debug impl prints the role only — never key bytes.
+struct PeerSession {
+    crypto: SessionCrypto,
+    role: Role,
+}
+
+impl std::fmt::Debug for PeerSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerSession").field("role", &self.role).finish()
+    }
 }
 
 impl UdpCarrier {
@@ -520,6 +553,8 @@ impl UdpCarrier {
             routes: BTreeMap::new(),
             names: BTreeMap::new(),
             held: VecDeque::new(),
+            sessions: BTreeMap::new(),
+            decryption_failures: 0,
             sends: 0,
             received: 0,
             dropped: 0,
@@ -531,6 +566,112 @@ impl UdpCarrier {
             corrupt_once: false,
             reorder_every: 0,
         })
+    }
+
+    /// Install (or replace) the session for one peer. After this call every
+    /// data frame to and from that peer is sealed with ChaCha20-Poly1305;
+    /// handshake control frames and ack/keepalive/close metadata stay in the
+    /// clear by design (see `crate::session`).
+    pub fn set_session(&mut self, peer: &PeerId, crypto: SessionCrypto, role: Role) {
+        self.sessions.insert(peer.clone(), PeerSession { crypto, role });
+    }
+
+    /// Whether a session key exists for this peer.
+    pub fn session_active(&self, peer: &PeerId) -> bool {
+        self.sessions.contains_key(peer)
+    }
+
+    /// Frames dropped at the crypto layer: failed tags, replayed nonces, or
+    /// malformed envelopes. Retransmission makes drops transparent to the
+    /// RPC layer; this counter is the honest signal that the wire was
+    /// attacked or degraded.
+    pub fn decryption_failures(&self) -> u64 {
+        self.decryption_failures
+    }
+
+    /// Seal one outbound data frame into an encrypted frame. Returns the new
+    /// frame bytes, or `None` when nothing should change (not a data frame, no
+    /// session, or the seal failed — the caller drops the frame and the
+    /// retransmission budget handles it).
+    fn seal_frame(&mut self, peer: &PeerId, frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.len() < crate::transport::FRAME_HEADER_BYTES || frame[5] != KIND_DATA {
+            return None;
+        }
+        let session = self.sessions.get_mut(peer)?;
+        let payload_len = usize::from(u16::from_be_bytes([frame[22], frame[23]]));
+        let end = crate::transport::FRAME_HEADER_BYTES + payload_len;
+        if frame.len() < end {
+            return None;
+        }
+        let (header, payload) = frame.split_at(crate::transport::FRAME_HEADER_BYTES);
+        let mut sealed_header = header.to_vec();
+        sealed_header[5] = KIND_SECRET;
+        let stream_id = u64::from_be_bytes(header[6..14].try_into().expect("eight bytes"));
+        let index = u32::from_be_bytes(header[14..18].try_into().expect("four bytes"));
+        let total = u32::from_be_bytes(header[18..22].try_into().expect("four bytes"));
+        // The AAD is the header as it will appear on the wire, so the length
+        // field must describe the sealed payload (nonce + ciphertext + tag)
+        // BEFORE the seal computes its tag over it.
+        let sealed_len = payload_len + 12 + 16;
+        sealed_header[22..24].copy_from_slice(&(sealed_len as u16).to_be_bytes());
+        let sealed = session
+            .crypto
+            .seal(session.role, &sealed_header, &payload[..payload_len])
+            .ok()?;
+        debug_assert_eq!(sealed.len(), sealed_len);
+        sealed_header[22..24].copy_from_slice(&(sealed.len() as u16).to_be_bytes());
+        Some(crate::transport::encode_frame(
+            KIND_SECRET,
+            stream_id,
+            index,
+            total,
+            &sealed,
+        ))
+    }
+
+    /// Open one inbound encrypted frame back into a plaintext data frame, in
+    /// place. Returns whether the buffer now holds a plaintext frame.
+    fn open_frame(&mut self, peer: &PeerId, bytes: &mut Vec<u8>) -> bool {
+        if bytes.len() < crate::transport::FRAME_HEADER_BYTES + HASH_BYTES
+            || bytes[5] != KIND_SECRET
+        {
+            return true;
+        }
+        let Some(session) = self.sessions.get_mut(peer) else {
+            // An encrypted frame from a peer with no session is not ours to
+            // read; drop it instead of passing ciphertext upstream.
+            self.decryption_failures = self.decryption_failures.saturating_add(1);
+            return false;
+        };
+        let payload_len = usize::from(u16::from_be_bytes([bytes[22], bytes[23]]));
+        let end = crate::transport::FRAME_HEADER_BYTES + payload_len + HASH_BYTES;
+        if bytes.len() != end {
+            self.decryption_failures = self.decryption_failures.saturating_add(1);
+            return false;
+        }
+        let stream_id = u64::from_be_bytes(bytes[6..14].try_into().expect("eight bytes"));
+        let index = u32::from_be_bytes(bytes[14..18].try_into().expect("four bytes"));
+        let total = u32::from_be_bytes(bytes[18..22].try_into().expect("four bytes"));
+        let sealed = &bytes[crate::transport::FRAME_HEADER_BYTES
+            ..crate::transport::FRAME_HEADER_BYTES + payload_len];
+        let sender_role = session.role.flip();
+        match session.crypto.open(sender_role, &bytes[..crate::transport::FRAME_HEADER_BYTES], sealed)
+        {
+            Ok(plaintext) => {
+                *bytes = crate::transport::encode_frame(
+                    KIND_DATA,
+                    stream_id,
+                    index,
+                    total,
+                    &plaintext,
+                );
+                true
+            }
+            Err(_) => {
+                self.decryption_failures = self.decryption_failures.saturating_add(1);
+                false
+            }
+        }
     }
 
     /// The local socket address, including an OS-assigned port.
@@ -617,7 +758,11 @@ impl UdpCarrier {
             Ok((length, addr)) => {
                 self.received = self.received.saturating_add(1);
                 let peer = self.name_for(addr)?;
-                Some((peer, buffer[..length].to_vec()))
+                let mut bytes = buffer[..length].to_vec();
+                if !self.open_frame(&peer, &mut bytes) {
+                    return None;
+                }
+                Some((peer, bytes))
             }
             Err(_) => None,
         }
@@ -662,9 +807,16 @@ impl crate::transport::DatagramIo for UdpCarrier {
         }
 
         let mut frame = bytes.to_vec();
+        // T-PUB-27: a data frame to a peer with a session is sealed before
+        // the fault-injection knobs, so the knobs (and every retransmission)
+        // operate on real wire bytes.
+        if let Some(sealed) = self.seal_frame(peer, &frame) {
+            frame = sealed;
+        }
+        let data_kind = is_data_kind(frame.get(5).copied().unwrap_or(u8::MAX));
         let once = self.corrupt_once
             && frame.len() > FRAME_HEADER_BYTES + HASH_BYTES
-            && frame[5] == 0;
+            && data_kind;
         if once {
             self.corrupt_once = false;
         }
@@ -672,7 +824,7 @@ impl crate::transport::DatagramIo for UdpCarrier {
             || (self.corrupt_every != 0
                 && self.sends.is_multiple_of(u64::from(self.corrupt_every))))
             && frame.len() > FRAME_HEADER_BYTES + HASH_BYTES
-            && frame[5] == 0
+            && data_kind
         {
             let at = frame.len() - HASH_BYTES - 1;
             frame[at] ^= 0xff;
@@ -708,12 +860,23 @@ impl crate::transport::DatagramIo for UdpCarrier {
             Ok((length, addr)) => {
                 self.received = self.received.saturating_add(1);
                 let peer = self.name_for(addr)?;
-                Some((peer, buffer[..length].to_vec()))
+                let mut bytes = buffer[..length].to_vec();
+                if !self.open_frame(&peer, &mut bytes) {
+                    // Failed tags, replays, and malformed envelopes are
+                    // dropped; retransmission makes the loss transparent.
+                    return None;
+                }
+                Some((peer, bytes))
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => None,
             Err(_) => None,
         }
     }
+}
+
+/// Whether a frame kind carries fragment payload bytes (plaintext or sealed).
+fn is_data_kind(kind: u8) -> bool {
+    kind == crate::transport::KIND_DATA || kind == crate::transport::KIND_SECRET
 }
 
 struct PeerState {
@@ -723,6 +886,11 @@ struct PeerState {
     last_seen_ms: u64,
     processed: BTreeSet<u64>,
     processed_order: VecDeque<u64>,
+    /// B-19: the server ephemeral minted for this peer's current client
+    /// ephemeral. Identical hello retries reuse it, so the re-derived
+    /// session and the re-sent welcome are byte-identical and the client
+    /// (which accepts the first welcome) never skew keys with the host.
+    session_eph: Option<(String, SessionSecrets)>,
 }
 
 impl PeerState {
@@ -734,6 +902,7 @@ impl PeerState {
             last_seen_ms: now,
             processed: BTreeSet::new(),
             processed_order: VecDeque::new(),
+            session_eph: None,
         }
     }
 
@@ -931,6 +1100,7 @@ impl<H: MeshHandler> MeshServer<H> {
                 join_token,
                 nonce,
                 protocol,
+                eph_pub_b64,
             } = control
             {
                 self.handle_hello(
@@ -940,6 +1110,7 @@ impl<H: MeshHandler> MeshServer<H> {
                     join_token,
                     &nonce,
                     protocol,
+                    eph_pub_b64,
                     now,
                 )?;
             }
@@ -965,6 +1136,7 @@ impl<H: MeshHandler> MeshServer<H> {
         join_token: Option<JoinPayload>,
         nonce: &str,
         protocol: u16,
+        client_eph_b64: Option<String>,
         now: u64,
     ) -> Result<(), MeshError> {
         if protocol != self.config.protocol {
@@ -989,7 +1161,7 @@ impl<H: MeshHandler> MeshServer<H> {
         }
 
         match self.authenticate(device_id, device_pubkey, join_token) {
-            Ok(()) => self.welcome(peer, device_id, device_pubkey, nonce, now),
+            Ok(()) => self.welcome(peer, device_id, device_pubkey, nonce, client_eph_b64, now),
             Err(error) => self.send_denied(peer, "denied", &error.message(), nonce),
         }
     }
@@ -1054,6 +1226,7 @@ impl<H: MeshHandler> MeshServer<H> {
         device_id: &str,
         device_pubkey: &str,
         nonce: &str,
+        client_eph_b64: Option<String>,
         now: u64,
     ) -> Result<(), MeshError> {
         if !self.peers.contains_key(peer) {
@@ -1073,12 +1246,53 @@ impl<H: MeshHandler> MeshServer<H> {
             state.last_seen_ms = now;
         }
 
+        // T-PUB-27 (B-19): a hello with an ephemeral upgrades the pair to an
+        // encrypted session. The server eph is minted ONCE per client eph and
+        // cached on the peer: identical hello retries (the same bytes, resent
+        // on a 1.5 s cadence) re-derive the *same* session and re-send the
+        // *same* welcome, so the client — which accepts the first welcome —
+        // can never skew keys with a later retry. A hello with a *new*
+        // client eph (a fresh handshake attempt) mints a fresh server eph.
+        let eph_pub_b64 = match client_eph_b64 {
+            Some(client_eph) => {
+                let state = self
+                    .peers
+                    .get_mut(peer)
+                    .ok_or_else(|| MeshError::Internal("the welcome peer vanished".into()))?;
+                let server_eph = match state
+                    .session_eph
+                    .as_ref()
+                    .filter(|(seen_client_eph, _)| seen_client_eph == &client_eph)
+                {
+                    Some((_, cached)) => cached.clone(),
+                    None => {
+                        let fresh = SessionSecrets::generate().map_err(|error| {
+                            MeshError::Internal(format!("no session ephemeral: {error}"))
+                        })?;
+                        state.session_eph = Some((client_eph.clone(), fresh.clone()));
+                        fresh
+                    }
+                };
+                let crypto = SessionCrypto::derive(
+                    &server_eph,
+                    &client_eph,
+                    device_id,
+                    self.device_id(),
+                )
+                .map_err(|error| MeshError::Invalid(format!("cannot derive the session: {error}")))?;
+                self.carrier.set_session(peer, crypto, Role::Server);
+                Some(server_eph.public_b64())
+            }
+            None => None,
+        };
+
         let welcome = MeshControl::Welcome {
             device_id: self.device_id().to_string(),
             device_pubkey: self.public_key_b64(),
             nonce: nonce.to_string(),
             protocol: self.config.protocol,
             peer_id: self.device_id().to_string(),
+            eph_pub_b64,
         };
         let payload = serde_json::to_vec(&welcome)
             .map_err(|error| MeshError::Internal(format!("cannot encode welcome: {error}")))?;
@@ -1267,12 +1481,17 @@ impl MeshClient {
         carrier.add_peer(server_peer.clone(), server_addr);
 
         let nonce = random_hex(16)?;
+        // T-PUB-27: offer an ephemeral so the whole session is sealed; the
+        // welcome answers with the server's ephemeral.
+        let client_eph = SessionSecrets::generate()
+            .map_err(|error| MeshError::Internal(format!("no session ephemeral: {error}")))?;
         let hello = MeshControl::Hello {
             device_id: device_key.device_id().to_string(),
             device_pubkey: device_key.public_key_b64(),
             join_token: join,
             nonce: nonce.clone(),
             protocol: config.protocol,
+            eph_pub_b64: Some(client_eph.public_b64()),
         };
         let payload = serde_json::to_vec(&hello)
             .map_err(|error| MeshError::Invalid(format!("cannot encode hello: {error}")))?;
@@ -1309,7 +1528,25 @@ impl MeshClient {
                         nonce: welcome_nonce,
                         protocol,
                         peer_id,
+                        eph_pub_b64,
                     } if welcome_nonce == nonce && protocol == config.protocol => {
+                        if let Some(server_eph) = &eph_pub_b64 {
+                            // Derive the same keys the server did, from the
+                            // answered ephemerals and both device ids, and
+                            // seal every data frame from here on.
+                            let crypto = SessionCrypto::derive(
+                                &client_eph,
+                                server_eph,
+                                device_key.device_id(),
+                                &device_id,
+                            )
+                            .map_err(|error| {
+                                MeshError::Invalid(format!(
+                                    "cannot derive the session: {error}"
+                                ))
+                            })?;
+                            carrier.set_session(&server_peer, crypto, Role::Client);
+                        }
                         let mux = StreamMux::new(&config.stream)?;
                         return Ok(Self {
                             carrier,
@@ -1322,6 +1559,7 @@ impl MeshClient {
                                 nonce: welcome_nonce,
                                 protocol,
                                 peer_id,
+                                eph_pub_b64,
                             },
                             next_stream: 1,
                             last_stats: TransferStats::default(),
@@ -1880,6 +2118,94 @@ mod tests {
     }
 
     #[test]
+    fn the_wire_carries_no_plaintext_and_tampering_replays_fail_closed() {
+        // T-PUB-27 (F1): with a session installed, the frame on the wire is
+        // ciphertext in a `KIND_SECRET` envelope; a captured datagram cannot
+        // contain the prompt text, tampering fails the tag, and a replayed
+        // frame is dropped by the nonce window.
+        let client_eph = SessionSecrets::generate().expect("client eph");
+        let server_eph = SessionSecrets::generate().expect("server eph");
+        let mut client = UdpCarrier::bind("127.0.0.1:0".parse().unwrap(), false).expect("bind");
+        let mut server = UdpCarrier::bind("127.0.0.1:0".parse().unwrap(), false).expect("bind");
+        let client_addr = client.local_addr().expect("addr");
+        let server_addr = server.local_addr().expect("addr");
+        client.add_peer(PeerId::new(server_addr.to_string()).unwrap(), server_addr);
+        server.add_peer(PeerId::new(client_addr.to_string()).unwrap(), client_addr);
+
+        let client_crypto = SessionCrypto::derive(
+            &client_eph,
+            &server_eph.public_b64(),
+            "device-client",
+            "device-server",
+        )
+        .expect("derive");
+        let server_crypto = SessionCrypto::derive(
+            &server_eph,
+            &client_eph.public_b64(),
+            "device-client",
+            "device-server",
+        )
+        .expect("derive");
+        client.set_session(
+            &PeerId::new(server_addr.to_string()).unwrap(),
+            client_crypto,
+            Role::Client,
+        );
+        server.set_session(
+            &PeerId::new(client_addr.to_string()).unwrap(),
+            server_crypto,
+            Role::Server,
+        );
+
+        // One data frame carrying a prompt over the mesh.
+        let prompt = b"the prompt: a secret sentence over the mesh";
+        let frame = crate::transport::encode_frame(KIND_DATA, 1, 0, 1, prompt);
+        let server_peer = PeerId::new(server_addr.to_string()).unwrap();
+
+        // What actually goes on the wire.
+        let sealed = client.seal_frame(&server_peer, &frame).expect("the frame is sealed");
+        assert_eq!(sealed[5], KIND_SECRET, "the wire frame is a secret frame");
+        assert!(
+            !String::from_utf8_lossy(&sealed).contains("secret sentence"),
+            "the captured datagram must not contain the prompt text"
+        );
+        assert_ne!(&sealed[..], &frame[..], "the wire bytes differ from plaintext");
+
+        // The receiver recovers the exact original frame.
+        client.send(&server_peer, &frame).expect("send on the wire");
+        let (peer, received) = server
+            .recv_timeout(Duration::from_millis(2_000))
+            .expect("the sealed frame arrives");
+        assert_eq!(peer.as_str(), client_addr.to_string());
+        assert_eq!(received, frame, "the opened frame is byte-identical");
+        assert_eq!(server.decryption_failures(), 0);
+
+        // A tampered frame fails its tag and is dropped: the corruption knob
+        // flips a byte of the ciphertext after the seal, exactly what an
+        // on-path attacker would do.
+        client.corrupt_next_data();
+        client.send(&server_peer, &frame).expect("tampered send");
+        assert!(
+            server.recv_timeout(Duration::from_millis(2_000)).is_none(),
+            "the tampered frame must be dropped"
+        );
+        assert!(server.decryption_failures() >= 1);
+
+        // A verbatim replay of a delivered frame is dropped by the window.
+        client.set_duplicate_every(1);
+        client.send(&server_peer, &frame).expect("replay send");
+        assert!(
+            server.recv_timeout(Duration::from_millis(2_000)).is_some(),
+            "the first copy is delivered"
+        );
+        assert!(
+            server.recv_timeout(Duration::from_millis(2_000)).is_none(),
+            "the replayed copy must be dropped"
+        );
+        assert!(server.decryption_failures() >= 2);
+    }
+
+    #[test]
     fn a_handshake_without_a_token_is_denied() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (owner, membership, token, _) = owner_and_token();
@@ -2027,9 +2353,13 @@ mod tests {
         assert_eq!(unsupported.code(), "unsupported_method");
 
         let server = running.stop();
+        // Under session encryption the corrupted fragment is stopped at the
+        // crypto layer: its AEAD tag fails, it never reaches the stream mux,
+        // and the retransmission still delivers the RPC. The server counts it
+        // as a decryption failure rather than a mux-level corrupt drop.
         assert!(
-            server.dropped_corrupt() >= 1,
-            "the server must count the corrupted fragment"
+            server.carrier.decryption_failures() >= 1,
+            "the server must count the tampered ciphertext"
         );
     }
 

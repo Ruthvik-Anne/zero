@@ -33,8 +33,10 @@ limitations.
   over the loopback-first [`UdpCarrier`]. The handshake, join-token, and
   approval flow, the ZMST framing, and the JSON RPC envelope are owned by
   `zero-mesh`; see `docs/mesh.md` for the wire contract and the security
-  boundary (plaintext UDP until mesh crypto exists, non-loopback bind is an
-  explicit `--lan` opt-in).
+  boundary (session frames are sealed with `zero_mesh::session` — X25519 +
+  HKDF + ChaCha20-Poly1305 — while handshake control frames and ack
+  metadata stay in the clear; non-loopback bind is an explicit `--lan`
+  opt-in).
 - **Handler**: `zero_daemon::mesh_serve::DaemonMeshHandler` implements the
   `MeshHandler` trait over the data directory. It is synchronous: one `step`
   of the server loop serves one datagram, and one `prompt` runs one provider
@@ -265,7 +267,8 @@ prompt instead. This will change when turns move to a background worker.
 Returns `unsupported_method`: no credential store is wired to the mesh
 handler, so nothing is stored **and nothing is logged**. Wire the
 credential store before enabling this method; do not accept secrets into a
-plaintext-UDP daemon.
+daemon whose peer has not negotiated a session (a client that offers no
+ephemeral still rides plaintext).
 
 ## Self-test
 
@@ -307,9 +310,15 @@ self-test complete
    approval gate therefore demonstrates mobile-approval semantics, not tool
    gating.
 2. **`steer` and `secret.submit` are typed refusals**, as documented above.
-3. **Plaintext UDP until mesh crypto.** The transport, tokens, and
-   membership approval are real, but datagrams are not encrypted; treat a
-   LAN-visible daemon accordingly (the default bind is loopback).
+3. **Session frames are encrypted; handshake metadata is not (2026-11-30).**
+   Both endpoints now run `zero_mesh::session`: the handshake carries one
+   X25519 ephemeral per side, HKDF derives keys bound to both device ids,
+   and every data fragment travels as a sealed `KIND_SECRET`
+   ChaCha20-Poly1305 frame with a 64-entry anti-replay window. What stays in
+   the clear by design: the hello/welcome/denied control frames and the
+   ack/keepalive/close metadata (stream ids and fragment indexes, never
+   prompt or transcript content). A client that offers no ephemeral still
+   pairs in plaintext, which keeps the legacy loopback peer working.
 4. **No streaming to the client.** A turn completes inside one RPC; the
    client re-reads the transcript. Multi-minute turns block the single
    server loop, so keepalives from other peers are not answered while a

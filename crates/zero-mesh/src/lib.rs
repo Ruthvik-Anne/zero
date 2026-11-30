@@ -149,6 +149,7 @@ pub mod portability;
 pub mod presence;
 pub mod relay;
 pub mod restore;
+pub mod session;
 pub mod snapshot;
 pub mod state;
 pub mod transfer;
