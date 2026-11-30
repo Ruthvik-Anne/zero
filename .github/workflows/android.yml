@@ -26,7 +26,10 @@ jobs:
           java-version: "21"
 
       - name: Set up Android SDK
+        # `tools` (the legacy SDK package) was removed from the repository.
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
