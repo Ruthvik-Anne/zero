@@ -95,6 +95,15 @@ zero-secrets CI mutation run on Linux is the recorded adjudicator for these
 three; if it misses one, the policy applies: strengthen the test, do not widen
 an exclusion.
 
+**The policy was vindicated (2026-11-30, B-23):** the Linux CI test run —
+before mutation even ran — proved the `machine_key.rs:191 restrict` survivor
+was a **real bug**: loading a legacy raw key on unix left it at its existing
+(world-readable) mode because the migration path never called `restrict()`.
+Fixed in the same commit as the finding; the unix migration now restricts to
+0600, mirroring the Windows DPAPI rewrite, and WSL Ubuntu runs the
+`machine_key` suite green. A surviving mutant on one platform is a defect or
+a weak test somewhere — never noise.
+
 ## Current results
 
 | Date | Crate | Mutants | Caught | Missed | Notes |
