@@ -25,7 +25,18 @@ struct Fixture {
 
 impl Fixture {
     fn new(signed: bool, project: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        // B-21: the workspace must live inside the home boundary the Halcyon
+        // mode discovery enforces. On Linux CI the system temp dir is /tmp,
+        // outside $HOME, so the temp workspace goes under the home directory
+        // (the mode document pins the path; nothing outside it is touched).
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("zero-cli-mode-")
+            .tempdir_in(home)
+            .unwrap();
         let keypair = KeyPair::keygen(Actor::User).unwrap();
         let pins = PinSet::new(vec![keypair.pinned_key()]).unwrap();
         let pins_path = dir.path().join("pins.json");
