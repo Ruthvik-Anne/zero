@@ -3869,6 +3869,47 @@ IDs never change; a withdrawn requirement is marked withdrawn, not deleted.
 
 ### 10.36 Traceability
 
+### 10.40 Product readiness (`PUB`)
+
+These requirements close the gap between the implemented libraries and a
+fully usable, publishable application. They are normative for M11.
+
+- **PUB-01 Runnable daemon.** MUST ship a daemon process with an authenticated
+  session API and CLI verbs to start, stop, and inspect it, so a client can use
+  Zero without linking the libraries.
+- **PUB-02 Mesh-only client.** MUST connect Android and other remote surfaces to
+  the daemon through the Zero mesh: pairing, authenticated UDP session streams,
+  membership approval, reconnect, and no HTTP control channel.
+- **PUB-03 Complete agent turn.** MUST run a real model turn end to end:
+  provider streaming, tools, policy approvals, usage and cost recording, and
+  durable session updates visible to attached clients.
+- **PUB-04 Console login and free models.** MUST wire OpenCode Console device
+  login, token refresh, and the documented free models (with their limits and
+  data terms) into the provider pool and picker.
+- **PUB-05 Signed release.** MUST produce signed APK/AAB and CLI artifacts with
+  a non-placeholder key, SBOM, and provenance; update verification MUST fail
+  without a configured release key.
+- **PUB-06 Store readiness.** MUST provide listing assets, privacy policy,
+  terms, data-safety declarations, support contact, and coherent versioning.
+- **PUB-07 Complete UX.** MUST implement every required surface and state
+  (pairing, sessions, transcript, composer, approvals, secrets, share,
+  settings), accessibility, dark/light themes, and externalized strings.
+- **PUB-08 Privacy and telemetry.** MUST default telemetry off, disclose data
+  flows, and make crash reporting and diagnostics explicit opt-ins.
+- **PUB-09 End-to-end verification.** MUST test Android, mesh, and daemon
+  together over real sockets in CI, not only through scripted seams.
+- **PUB-10 Platform security.** MUST enforce sandbox and key protection with the
+  OS mechanisms where available (job objects, bwrap/seccomp, sandbox-exec,
+  DPAPI, TPM/systemd-creds, Keychain); policy-only seams are not sufficient.
+- **PUB-11 Release CI.** MUST build, test, lint, and sign Android and CLI
+  artifacts reproducibly in CI, with the signature verified before publishing.
+- **PUB-12 User documentation.** MUST ship complete install, connect, pair, run,
+  update, and troubleshooting documentation for the released app.
+- **PUB-13 Mode-gated free models.** MUST expose the documented free OpenCode
+  models through a provider that requires an active, verified Halcyon mode for
+  the workspace on every request, and MUST refuse a paid or undocumented model
+  on that path. The gate MUST NOT be bypassable from the provider crate.
+
 | Area | Module (see `architecture.md`) | Milestone (`plan.md`) |
 |---|---|---|
 | FND | `zero-types`, `zero-store`, `zero-cli` | M0 |
@@ -3898,6 +3939,7 @@ IDs never change; a withdrawn requirement is marked withdrawn, not deleted.
 | TOOL | `zero-agent` (registry), `zero-kernel` | M4 |
 | AUT | `zero-agent`, `zero-sched` | M4, M6 |
 | PAR | docs | continuous |
+| PUB | `android/`, `zero-daemon`, `zero-mesh`, `zero-cli` | M11 |
 
 Part 10 is the normative source. If `architecture.md`, `plan.md`, or
 `tasks.md` disagree with a requirement here, this part wins and the other

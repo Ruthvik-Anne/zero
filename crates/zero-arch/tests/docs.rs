@@ -24,7 +24,7 @@ mod tests {
                 "requirement index is missing area {area}"
             );
         }
-        assert_eq!(areas.len(), 38, "Part 10 declares 38 areas");
+        assert_eq!(areas.len(), 39, "Part 10 declares 39 areas");
     }
 
     #[test]

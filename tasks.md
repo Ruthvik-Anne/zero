@@ -3,14 +3,43 @@
 Execution list derived from `features.md` Part 10 and `plan.md`. Every task
 names the requirements it satisfies and the evidence that closes it.
 
-- **Status:** `todo` (default), `doing`, `done`, `blocked`, `moved`. A task is
-  `done` only with the evidence linked.
+- **Status:** `[ ]` open, `[-]` partial, `[X]` done. A task is `[X]` only with the
+  evidence linked. `**blocked**` marks an open task waiting on an external input.
 - **Done** is a command, a test name, or an artifact a reviewer can check.
 - **Deps** names task IDs that must close first.
 - A task with no requirement reference is invalid and fails the traceability
   check.
 - When a requirement changes, its tasks change in the same commit
   (`plan.md` section 9).
+
+## Definition of complete
+
+The greater goal: a 24/7 factory in which a small model takes a specification and
+produces a change set that is built, tested, reviewed, and security-checked with no
+human in the loop except at the gates in `features.md`.
+
+A task is complete only when all six hold:
+
+1. **As specified.** The requirement text is met as written. A substituted capability
+   — a different tool, a stub, a narrower input — is not complete, however well
+   tested. See `docs/failure-modes-audit.md`.
+2. **Reachable.** The capability is on the agent's execution path: constructible by
+   `AgentLoop`, callable through `call_with_permit`, not test-only. A seam no turn
+   reaches is not complete.
+3. **One command.** A named command in this repository reproduces the evidence, and
+   the output is recorded in the milestone's evidence file. Prose is not evidence.
+4. **Fails when reverted.** Reverting the implementation makes that command fail. A
+   test that passes without the code does not close the task.
+5. **Goal-shaped.** The evidence measures the factory outcome — a spec line became a
+   tested change, a gate blocked a bad patch, a model turn produced a verified
+   result — not an internal invariant alone.
+6. **No deferred core.** No part of the requirement is deferred to "a later task"
+   inside a milestone declared closed.
+
+`**Complete when:**` is the single predicate a reviewer checks for an open task;
+every task marked `[ ]` or `[-]` carries exactly one. `**Done:**` states the intended
+end state; where the two disagree, `**Complete when:**` wins and the task stays open.
+A closed task (`[X]`) instead carries its recorded evidence.
 
 ---
 
@@ -77,27 +106,25 @@ Commands were run from the repository root on 2026-11-25. `ci-local.ps1` runs
 the same steps as the CI matrix and ends with `local CI: OK`. Detailed output is
 recorded in `docs/m0-evidence.md`.
 
-| Task | Status | Evidence |
-|---|---|---|
-| T-FND-01 | done | `cargo test -p zero-arch`: real-workspace check plus cycle and upward-edge fixtures; 24 crates, 23 edges, no violation. |
-| T-FND-02 | done | `cargo test -p zero-types error::tests`: 53 codes, unique, each with a remediation; `docs/errors.md` must match exactly. |
-| T-FND-03 | done | `cargo test -p zero-types id::tests::same_seed_reproduces_identical_event_order`: 1,000 events, same trace twice, different seed differs. |
-| T-FND-04 | done | `config::tests::matrix_covers_every_layer_pair` (15 pairs) and `untrusted_project_config_is_inert`. |
-| T-FND-05 | done | `paths::tests::each_platform_resolves_every_kind` (12 paths) and `docs_table_matches_the_code`; `docs/data-directories.md`. |
-| T-FND-06 | done | `migrate::tests::fixtures_from_every_prior_version_migrate_and_round_trip` plus downgrade-refusal and missing-step cases. |
-| T-FND-07 | done | `log::tests::seeded_secret_never_appears_in_any_sink` (memory and file sinks, message and field). |
-| T-FND-08 | done | `cargo test -p zero-store --test kill_loop` (76 records across 4 hard kills, replay dense), SQLite WAL tests, blob dedupe/corruption tests. |
-| T-FND-09 | done | `durability::tests::one_thousand_injected_crashes_leave_no_torn_record`: 1,000 crashes, prefix property, repair and continue. |
-| T-FND-10 | done | `proto::tests::golden_fixtures_decode_identically` and `node protocol/ts/check.mjs` (2 fixtures, decode and re-encode byte-identical). |
-| T-FND-11 | done | `cargo test -p zero-cli`: unknown verb prints `` `resume` `` and exits non-zero; version, help, doctor, completion, service tests. |
-| T-FND-12 | done | `limits::tests::runaway_*_returns_a_typed_error` for memory, disk, file size, process count, CPU; `telemetry::tests` (nothing sent). |
-| T-FND-13 | done | `net::tests::offline_reports_every_network_feature_as_unavailable` and the offline file-work smoke test. |
-| T-TST-01 | done | Hosted run [45490519929](https://github.com/Ruthvik-Anne/zero/actions/runs/45490519929) on `ci/m0-m1-verification`: all 8 jobs green — the six targets `x86_64-unknown-linux-gnu` (1m27s), `aarch64-unknown-linux-gnu` (1m9s), `x86_64-apple-darwin` (2m39s), `aarch64-apple-darwin` (2m16s), `x86_64-pc-windows-msvc` (2m23s), `aarch64-pc-windows-msvc` (2m24s), plus `protocol readers` (20s) and `traceability and docs` (25s). Each target ran build, clippy `-D warnings`, tests, docs and architecture gates; the benchmark gate ran on `x86_64-unknown-linux-gnu`. |
-| T-TST-02 | done | `cargo test -p zero-tui`: smoke frame read back, wide cells, erase, unknown sequences recorded. |
-| T-TST-03 | done | `sim::tests`: identical traces per seed, 200-interleaving explorer with the lock invariant. |
-| T-TST-04 | done | `cargo run -p xtask -- bench --record` then `--check`; `bench/baselines.json`; CI runs `bench --check`. Observed: startup 197.68 ms, frame 2594.18 µs, attach 419.77 ms (with a warm-up before sampling). |
-| T-PAR-01 | done | `cargo run -p xtask -- check-traceability`: 478 requirements, 276 tasks, 38 areas, OK; negative fixtures cover missing refs, unknown refs, duplicates, uncovered areas; CI jobs run it. |
-| T-PAR-02 | done | `docs/requirements-index.md` generated and tested against Part 10 (38 areas); `cargo test -p zero-arch --test docs` asserts the four documents cross-link. |
+- [X] **T-FND-01** — `cargo test -p zero-arch`: real-workspace check plus cycle and upward-edge fixtures; 24 crates, 23 edges, no violation.
+- [X] **T-FND-02** — `cargo test -p zero-types error::tests`: 53 codes, unique, each with a remediation; `docs/errors.md` must match exactly.
+- [X] **T-FND-03** — `cargo test -p zero-types id::tests::same_seed_reproduces_identical_event_order`: 1,000 events, same trace twice, different seed differs.
+- [X] **T-FND-04** — `config::tests::matrix_covers_every_layer_pair` (15 pairs) and `untrusted_project_config_is_inert`.
+- [X] **T-FND-05** — `paths::tests::each_platform_resolves_every_kind` (12 paths) and `docs_table_matches_the_code`; `docs/data-directories.md`.
+- [X] **T-FND-06** — `migrate::tests::fixtures_from_every_prior_version_migrate_and_round_trip` plus downgrade-refusal and missing-step cases.
+- [X] **T-FND-07** — `log::tests::seeded_secret_never_appears_in_any_sink` (memory and file sinks, message and field).
+- [X] **T-FND-08** — `cargo test -p zero-store --test kill_loop` (76 records across 4 hard kills, replay dense), SQLite WAL tests, blob dedupe/corruption tests.
+- [X] **T-FND-09** — `durability::tests::one_thousand_injected_crashes_leave_no_torn_record`: 1,000 crashes, prefix property, repair and continue.
+- [X] **T-FND-10** — `proto::tests::golden_fixtures_decode_identically` and `node protocol/ts/check.mjs` (2 fixtures, decode and re-encode byte-identical).
+- [X] **T-FND-11** — `cargo test -p zero-cli`: unknown verb prints `` `resume` `` and exits non-zero; version, help, doctor, completion, service tests.
+- [X] **T-FND-12** — `limits::tests::runaway_*_returns_a_typed_error` for memory, disk, file size, process count, CPU; `telemetry::tests` (nothing sent).
+- [X] **T-FND-13** — `net::tests::offline_reports_every_network_feature_as_unavailable` and the offline file-work smoke test.
+- [X] **T-TST-01** — Hosted run [45490519929](https://github.com/Ruthvik-Anne/zero/actions/runs/45490519929) on `ci/m0-m1-verification`: all 8 jobs green — the six targets `x86_64-unknown-linux-gnu` (1m27s), `aarch64-unknown-linux-gnu` (1m9s), `x86_64-apple-darwin` (2m39s), `aarch64-apple-darwin` (2m16s), `x86_64-pc-windows-msvc` (2m23s), `aarch64-pc-windows-msvc` (2m24s), plus `protocol readers` (20s) and `traceability and docs` (25s). Each target ran build, clippy `-D warnings`, tests, docs and architecture gates; the benchmark gate ran on `x86_64-unknown-linux-gnu`.
+- [X] **T-TST-02** — `cargo test -p zero-tui`: smoke frame read back, wide cells, erase, unknown sequences recorded.
+- [X] **T-TST-03** — `sim::tests`: identical traces per seed, 200-interleaving explorer with the lock invariant.
+- [X] **T-TST-04** — `cargo run -p xtask -- bench --record` then `--check`; `bench/baselines.json`; CI runs `bench --check`. Observed: startup 197.68 ms, frame 2594.18 µs, attach 419.77 ms (with a warm-up before sampling).
+- [X] **T-PAR-01** — `cargo run -p xtask -- check-traceability`: 478 requirements, 276 tasks, 38 areas, OK; negative fixtures cover missing refs, unknown refs, duplicates, uncovered areas; CI jobs run it.
+- [X] **T-PAR-02** — `docs/requirements-index.md` generated and tested against Part 10 (38 areas); `cargo test -p zero-arch --test docs` asserts the four documents cross-link.
 
 ## M1 — Agent core and sessions
 
@@ -160,27 +187,25 @@ Run on 2026-11-25 from the repository root. Detailed output is in
 `ZERO_LIVE_OPENAI=1` / `ZERO_LIVE_OLLAMA=1` and skip by default; the recorded
 fixtures run the real adapters over loopback HTTP instead.
 
-| Task | Status | Evidence |
-|---|---|---|
-| T-SES-01 | done | `session::tests::round_trip_covers_every_entry_kind`: 13 entry kinds round-trip with stable tags. |
-| T-SES-02 | done | `tree::tests::three_level_tree_forks_resumes_and_renders`: A→B→C, fork prefix, cumulative files, indented render. |
-| T-SES-03 | done | `compaction::tests::long_session_compacts_without_losing_the_visible_tail_or_kernel_state`: 92 removed, 8 kept, kernel state and hooks retained. |
-| T-SES-04 | done | `cargo test -p zero-agent --test summary_resume`: fixture shape and the summary present in the resumed prompt. |
-| T-SES-05 | done | `context::tests`: AGENTS over CLAUDE, nearest wins, 32 KiB character-safe cap; `docs/context-files.md`. |
-| T-SES-06 | done | `cargo test -p zero-store --test session_lease`: two processes, one creator, loser names the owner. |
-| T-SES-07 | done | `cargo test -p zero-store --test attach -- --nocapture`: 618 MiB, 5,242,880 records, 24,792-byte tail, index reused. |
-| T-SES-08 | done | `cargo test -p zero-daemon`: kill/restart with one retry, four failures → Failed, adoption and coordinated shutdown. |
-| T-SES-09 | done | `journal::tests`: replay applies one effect; an unfinished `begin` is reported uncertain, never replayed. |
-| T-SES-10 | done | `export::tests::export_wipe_import_resume_produces_an_identical_transcript`: identical transcript and artifact. |
-| T-SES-11 | done | `r#loop::tests::scripted_three_turn_fixture_runs_end_to_end`: 3 turns, 2 tool results, accounted usage. |
-| T-SES-12 | done | `cargo test -p zero-cli --test line`: terminal-free turns, resume on the second run, `--script` required. |
-| T-PRV-01 | done | `conformance::tests::scripted_provider_passes_the_conformance_suite`: 5 cases, and a negative case fails. |
-| T-PRV-02 | done | `cargo test -p zero-model --test http_fixture hosted_*`: SSE fixture over loopback, usage and tool call, 401 mapping; live test behind a flag. |
-| T-PRV-03 | done | `cargo test -p zero-model --test http_fixture local_*`: offline NDJSON session and `/api/show` tool detection; live test behind a flag. |
-| T-PRV-04 | done | `errors::tests::a_fixture_for_every_error_code`: 14 HTTP fixtures and 6 transport kinds. |
-| T-MON-01 | done | `queue::tests`: steering defers mid-tool and applies once at the boundary; durable reload; full-queue rejection. |
-| T-AR-01 | done | `r#loop::tests::crash_mid_turn_resumes_without_duplicating_the_side_effect`: uncertain result reported, zero re-execution. |
-| T-SES-13 | done | `artifacts::tests::artifacts_resolve_from_the_transcript_after_resume` and `tree::tests::auto_names_from_project_and_timestamp`. |
+- [X] **T-SES-01** — `session::tests::round_trip_covers_every_entry_kind`: 13 entry kinds round-trip with stable tags.
+- [X] **T-SES-02** — `tree::tests::three_level_tree_forks_resumes_and_renders`: A→B→C, fork prefix, cumulative files, indented render.
+- [X] **T-SES-03** — `compaction::tests::long_session_compacts_without_losing_the_visible_tail_or_kernel_state`: 92 removed, 8 kept, kernel state and hooks retained.
+- [X] **T-SES-04** — `cargo test -p zero-agent --test summary_resume`: fixture shape and the summary present in the resumed prompt.
+- [X] **T-SES-05** — `context::tests`: AGENTS over CLAUDE, nearest wins, 32 KiB character-safe cap; `docs/context-files.md`.
+- [X] **T-SES-06** — `cargo test -p zero-store --test session_lease`: two processes, one creator, loser names the owner.
+- [X] **T-SES-07** — `cargo test -p zero-store --test attach -- --nocapture`: 618 MiB, 5,242,880 records, 24,792-byte tail, index reused.
+- [X] **T-SES-08** — `cargo test -p zero-daemon`: kill/restart with one retry, four failures → Failed, adoption and coordinated shutdown.
+- [X] **T-SES-09** — `journal::tests`: replay applies one effect; an unfinished `begin` is reported uncertain, never replayed.
+- [X] **T-SES-10** — `export::tests::export_wipe_import_resume_produces_an_identical_transcript`: identical transcript and artifact.
+- [X] **T-SES-11** — `r#loop::tests::scripted_three_turn_fixture_runs_end_to_end`: 3 turns, 2 tool results, accounted usage.
+- [X] **T-SES-12** — `cargo test -p zero-cli --test line`: terminal-free turns, resume on the second run, `--script` required.
+- [X] **T-PRV-01** — `conformance::tests::scripted_provider_passes_the_conformance_suite`: 5 cases, and a negative case fails.
+- [X] **T-PRV-02** — `cargo test -p zero-model --test http_fixture hosted_*`: SSE fixture over loopback, usage and tool call, 401 mapping; live test behind a flag.
+- [X] **T-PRV-03** — `cargo test -p zero-model --test http_fixture local_*`: offline NDJSON session and `/api/show` tool detection; live test behind a flag.
+- [X] **T-PRV-04** — `errors::tests::a_fixture_for_every_error_code`: 14 HTTP fixtures and 6 transport kinds.
+- [X] **T-MON-01** — `queue::tests`: steering defers mid-tool and applies once at the boundary; durable reload; full-queue rejection.
+- [X] **T-AR-01** — `r#loop::tests::crash_mid_turn_resumes_without_duplicating_the_side_effect`: uncertain result reported, zero re-execution.
+- [X] **T-SES-13** — `artifacts::tests::artifacts_resolve_from_the_transcript_after_resume` and `tree::tests::auto_names_from_project_and_timestamp`.
 
 ## M2 — Safety core
 
@@ -257,33 +282,31 @@ Ubuntu (`CARGO_TARGET_DIR=/tmp/zero-target cargo test -p zero-policy -p zero-fs`
 Hosted matrix run [45532483220](https://github.com/Ruthvik-Anne/zero/actions/runs/45532483220)
 is green on all eight jobs. Detailed output is in `docs/m2-evidence.md`.
 
-| Task | Status | Evidence |
-|---|---|---|
-| T-POL-01 | done | `mode::tests::matrix_is_exhaustive_and_matches_the_golden_defaults`: 5 modes × 15 classes = 75 cells; the golden rows are the regression gate. |
-| T-POL-02 | done | `eval::tests::conflicting_rules_resolve_to_deny`, `self_escalation_is_a_typed_hard_deny`, `approval_lifts_an_ask_but_never_a_deny`. |
-| T-POL-03 | done | `dispatch::tests::a_mode_change_re_evaluates_pending_calls_and_not_the_running_one`; the running call finishes, pending calls use the new policy version. |
-| T-POL-04 | done | `dispatch::tests::kernel_writes_are_denied_in_plan_mode_without_running_the_effect`: the effect closure never runs. |
-| T-POL-05 | done | `approval::tests`: exact-hash binding, a mutated command needs a new approval, expiry, first decision wins, durable across reopen. |
-| T-POL-06 | done | `regulator::tests::each_code_rule_has_a_fixture`: protected path, raw delete, inline secret, credential, network allowlist, cost, recursion, schema change. |
-| T-POL-07 | done | `regulator::tests::injected_tool_output_cannot_reach_the_regulator_prompt`; `RegulatorInput` has no tool-output field. |
-| T-POL-08 | done | `regulator::tests::a_regulator_outage_blocks_instead_of_allowing`: absent and failing regulator both yield `Ask` plus `zero.pol.regulator_unavailable`. |
-| T-POL-09 | done | `headless::tests::a_headless_run_queues_one_item_and_completes_independent_work`; durable queue, resolve once. |
-| T-POL-10 | done | `transitions::tests::transition_matrix_with_in_flight_work` and `mode_persists_across_reopen_and_compaction`. |
-| T-POL-11 | done | `eval` hard deny for agent mode change; `tests/policy_dispatch.rs::self_escalation_is_denied_with_an_audit_record`; protected policy path in `tests/bypass.rs`. |
-| T-POL-12 | done | `eval::tests::plan_mode_requires_verified_read_only_tools`: unverified asks, verified allows, a write tool still asks. |
-| T-DEL-01 | done | `delete::tests::the_destructive_corpus_has_zero_false_allows`: 17 POSIX cases including `sudo`, `env`, `sh -c`, `bash -lc`, `xargs`, `find -delete`, `git clean`. |
-| T-DEL-02 | done | Same test: 10 PowerShell and 6 cmd cases, including `powershell -Command` and `cmd /c`, plus `Clear-Content` and aliases. |
-| T-DEL-03 | done | `cargo test -p zero-policy --test python_guard`: 10 listed calls raise `DeletionBlocked`; a fresh-path rename still works. |
-| T-DEL-04 | done | `tests/shims_windows.rs` blocks a PowerShell `Remove-Item`; `tests/shims_unix.rs` blocks a Makefile `rm -rf` through the PATH shim (green in WSL and hosted Linux). |
-| T-DEL-05 | done | `zero-fs` trash tests: project file, read-only, long path, open file, symlink (target kept), cross-device on a separate tmpfs, protected refusal. |
-| T-DEL-06 | done | `overwrite_journal::tests::an_overwrite_restores_byte_exactly` (4 KiB binary), snapshots survive reopen, truncation recoverable. |
-| T-DEL-07 | done | `protected::tests::each_listed_path_returns_a_refusal_with_the_reason` (9 kinds) plus trash refusal for home and `.git`. |
-| T-DEL-08 | done | `purge::tests::purge_is_dry_run_confirmed_and_audited`: dry-run, exact digest, literal phrase, changed plan refused, audit row; no agent route. |
-| T-DEL-09 | done | `retention::tests::gc_deletes_nothing_outside_the_data_root_and_trashes_expired_data`, dry-run, symlink escape skipped. |
-| T-TRU-01 | done | `trust::tests::an_untrusted_repo_contributes_nothing` and `trust_and_revocation_control_loading`: hooks, monitors, MCP, skills, instructions, and `.halcyon-mode` are inert until trusted; policy is plan-equivalent. |
-| T-TRU-02 | done | `audit::tests::the_chain_verifies_and_detects_an_edited_record` and `deleting_a_middle_record_breaks_the_chain`; tampered logs refuse to open. |
-| T-TRU-03 | done | `sandbox_windows` (job object, 64 MiB cap, kill-on-close) and `sandbox_linux` (Landlock denies writes, reads succeed; green in WSL); decision record `docs/decisions/0001-sandbox.md`. |
-| T-TRU-04 | done | `tests/bypass.rs::bypass_suite_fails_closed` covers seven routes; `a_denied_tool_never_executes_through_the_loop`; permits are bound to one action hash. |
+- [X] **T-POL-01** — `mode::tests::matrix_is_exhaustive_and_matches_the_golden_defaults`: 5 modes × 15 classes = 75 cells; the golden rows are the regression gate.
+- [X] **T-POL-02** — `eval::tests::conflicting_rules_resolve_to_deny`, `self_escalation_is_a_typed_hard_deny`, `approval_lifts_an_ask_but_never_a_deny`.
+- [X] **T-POL-03** — `dispatch::tests::a_mode_change_re_evaluates_pending_calls_and_not_the_running_one`; the running call finishes, pending calls use the new policy version.
+- [X] **T-POL-04** — `dispatch::tests::kernel_writes_are_denied_in_plan_mode_without_running_the_effect`: the effect closure never runs.
+- [X] **T-POL-05** — `approval::tests`: exact-hash binding, a mutated command needs a new approval, expiry, first decision wins, durable across reopen.
+- [X] **T-POL-06** — `regulator::tests::each_code_rule_has_a_fixture`: protected path, raw delete, inline secret, credential, network allowlist, cost, recursion, schema change.
+- [X] **T-POL-07** — `regulator::tests::injected_tool_output_cannot_reach_the_regulator_prompt`; `RegulatorInput` has no tool-output field.
+- [X] **T-POL-08** — `regulator::tests::a_regulator_outage_blocks_instead_of_allowing`: absent and failing regulator both yield `Ask` plus `zero.pol.regulator_unavailable`.
+- [X] **T-POL-09** — `headless::tests::a_headless_run_queues_one_item_and_completes_independent_work`; durable queue, resolve once.
+- [X] **T-POL-10** — `transitions::tests::transition_matrix_with_in_flight_work` and `mode_persists_across_reopen_and_compaction`.
+- [X] **T-POL-11** — `eval` hard deny for agent mode change; `tests/policy_dispatch.rs::self_escalation_is_denied_with_an_audit_record`; protected policy path in `tests/bypass.rs`.
+- [X] **T-POL-12** — `eval::tests::plan_mode_requires_verified_read_only_tools`: unverified asks, verified allows, a write tool still asks.
+- [X] **T-DEL-01** — `delete::tests::the_destructive_corpus_has_zero_false_allows`: 17 POSIX cases including `sudo`, `env`, `sh -c`, `bash -lc`, `xargs`, `find -delete`, `git clean`.
+- [X] **T-DEL-02** — Same test: 10 PowerShell and 6 cmd cases, including `powershell -Command` and `cmd /c`, plus `Clear-Content` and aliases.
+- [X] **T-DEL-03** — `cargo test -p zero-policy --test python_guard`: 10 listed calls raise `DeletionBlocked`; a fresh-path rename still works.
+- [X] **T-DEL-04** — `tests/shims_windows.rs` blocks a PowerShell `Remove-Item`; `tests/shims_unix.rs` blocks a Makefile `rm -rf` through the PATH shim (green in WSL and hosted Linux).
+- [X] **T-DEL-05** — `zero-fs` trash tests: project file, read-only, long path, open file, symlink (target kept), cross-device on a separate tmpfs, protected refusal.
+- [X] **T-DEL-06** — `overwrite_journal::tests::an_overwrite_restores_byte_exactly` (4 KiB binary), snapshots survive reopen, truncation recoverable.
+- [X] **T-DEL-07** — `protected::tests::each_listed_path_returns_a_refusal_with_the_reason` (9 kinds) plus trash refusal for home and `.git`.
+- [X] **T-DEL-08** — `purge::tests::purge_is_dry_run_confirmed_and_audited`: dry-run, exact digest, literal phrase, changed plan refused, audit row; no agent route.
+- [X] **T-DEL-09** — `retention::tests::gc_deletes_nothing_outside_the_data_root_and_trashes_expired_data`, dry-run, symlink escape skipped.
+- [X] **T-TRU-01** — `trust::tests::an_untrusted_repo_contributes_nothing` and `trust_and_revocation_control_loading`: hooks, monitors, MCP, skills, instructions, and `.halcyon-mode` are inert until trusted; policy is plan-equivalent.
+- [X] **T-TRU-02** — `audit::tests::the_chain_verifies_and_detects_an_edited_record` and `deleting_a_middle_record_breaks_the_chain`; tampered logs refuse to open.
+- [X] **T-TRU-03** — `sandbox_windows` (job object, 64 MiB cap, kill-on-close) and `sandbox_linux` (Landlock denies writes, reads succeed; green in WSL); decision record `docs/decisions/0001-sandbox.md`.
+- [X] **T-TRU-04** — `tests/bypass.rs::bypass_suite_fails_closed` covers seven routes; `a_denied_tool_never_executes_through_the_loop`; permits are bound to one action hash.
 
 ## M3 — TUI and actions
 
@@ -356,36 +379,33 @@ green on all eight jobs. Detailed output is in `docs/m3-evidence.md`. The golden
 comparator normalises line endings so hosted checks on LF checkouts match the
 recorded frames.
 
-| Task | Status | Evidence |
-|---|---|---|
-| T-TUI-01 | done | `buffer::tests::invariants_hold_under_random_mutations`: 2,000 seeded mutations with a Unicode corpus; resizing clears a truncated wide glyph. |
-| T-TUI-02 | done | `screen::tests::wide_glyphs_and_styles_have_byte_exact_golden_output`; changed-run-only output with `CSI ?2026h/l`; fallback redraw without markers. |
-| T-TUI-03 | done | `unicode::tests`: CJK, emoji ZWJ/skin tone/flags, combining marks, tabs, `[RTL]` degradation, control stripping; grid corpus renders without corruption. |
-| T-TUI-04 | done | `markdown::tests::a_ten_thousand_message_stream_keeps_parse_and_layout_flat`: <128 bytes scanned per push, ≤41 blocks per frame, thinking folded. |
-| T-TUI-05 | done | `transcript::tests::layout_visits_only_visible_messages_and_scroll_cost_is_flat`: bounded visits with 10k history; fullscreen toggle. |
-| T-TUI-06 | done | `input::tests`: Windows Terminal, ConPTY, tmux, legacy, Kitty Shift+Tab; bounded Kitty probe; paste, mouse, focus, resize. |
-| T-TUI-07 | done | `selection::tests::an_async_refresh_cannot_move_the_selection`; stale generation rejected. |
-| T-TUI-08 | done | `slow::tests::forty_millisecond_writes_switch_to_slow_frames`; frame interval ≥ 80 ms. |
-| T-TUI-09 | done | `theme::tests`: 29 tokens, every one overridable and documented in `docs/themes.md`; JSON round-trip rejects partial themes. |
-| T-TUI-10 | done | `cargo test -p zero-tui --test golden`: five scenes across three sizes, text plus escape sequences. |
-| T-TUI-11 | done | `a11y::tests`: scripted screen-reader session, no-animation, high contrast, text-only state. |
-| T-TUI-12 | done | `image::tests`: Kitty, iTerm2, half-block, and none all resolve `image:<id>`; protocol detection. |
-| T-TUI-13 | done | `modal::tests::an_agent_cannot_forge_a_modal_or_draw_into_it`; host-only approval/secret chrome; controls stripped. |
-| T-TUI-14 | done | `status::tests`: idle/working, queue, approvals, WARN/STOPPED budget; mode change visible next frame. |
-| T-TUI-15 | done | `nonblocking::tests`: 20 input events drained in <150 ms while two 800 ms jobs run. |
-| T-TUI-16 | done | `zero-daemon-app` `the_draft_survives_the_handoff_round_trip`. |
-| T-ACT-01 | done | `record::tests::a_schema_test_rejects_a_missing_field`; `deny_unknown_fields`, namespacing, lint. |
-| T-ACT-02 | done | `executor::tests::slash_and_implicit_forms_emit_identical_events`. |
-| T-ACT-03 | done | `palette::tests`: denied actions carry the reason; fuzzy prefix and acronym search; categories grouped. |
-| T-ACT-04 | done | `keys::tests::every_action_is_rebindable`; conflicts typed; per-surface defaults. |
-| T-ACT-05 | done | `executor::tests::a_non_invocable_action_is_unreachable_by_the_agent`; `actions-lint` reports 6 agent-invocable. |
-| T-ACT-06 | done | `executor::tests::replaying_a_request_applies_one_effect`. |
-| T-ACT-07 | done | `executor::tests::rm_through_the_shell_prefix_is_blocked_by_the_deletion_guard`; `echo` still runs. |
-| T-ACT-08 | done | `zero-daemon-app` worker ops refuse outside the daemon surface; `Ctrl+B` default binding. |
-| T-ACT-09 | done | `cargo run -p zero-actions --bin actions-lint` (17 registered, OK) and the CI step. |
-| T-ACT-10 | done | `executor::tests::a_deterministic_action_makes_no_provider_call`; executor holds no provider. |
-| T-ACT-11 | done | `executor::tests::the_audit_reconstructs_a_session_of_actions`: actor, surface, digest, verdict, outcome. |
-| T-ACT-12 | done | `registry::tests::a_plugin_cannot_shadow_a_core_id`; unnamespaced ids refused. |
+- [X] **T-TUI-01** — `buffer::tests::invariants_hold_under_random_mutations`: 2,000 seeded mutations with a Unicode corpus; resizing clears a truncated wide glyph.
+- [X] **T-TUI-02** — `screen::tests::wide_glyphs_and_styles_have_byte_exact_golden_output`; changed-run-only output with `CSI ?2026h/l`; fallback redraw without markers.
+- [X] **T-TUI-03** — `unicode::tests`: CJK, emoji ZWJ/skin tone/flags, combining marks, tabs, `[RTL]` degradation, control stripping; grid corpus renders without corruption.
+- [X] **T-TUI-04** — `markdown::tests::a_ten_thousand_message_stream_keeps_parse_and_layout_flat`: <128 bytes scanned per push, ≤41 blocks per frame, thinking folded.
+- [X] **T-TUI-05** — `transcript::tests::layout_visits_only_visible_messages_and_scroll_cost_is_flat`: bounded visits with 10k history; fullscreen toggle.
+- [X] **T-TUI-06** — `input::tests`: Windows Terminal, ConPTY, tmux, legacy, Kitty Shift+Tab; bounded Kitty probe; paste, mouse, focus, resize.
+- [X] **T-TUI-07** — `selection::tests::an_async_refresh_cannot_move_the_selection`; stale generation rejected.
+- [X] **T-TUI-08** — `slow::tests::forty_millisecond_writes_switch_to_slow_frames`; frame interval ≥ 80 ms.
+- [X] **T-TUI-09** — `theme::tests`: 29 tokens, every one overridable and documented in `docs/themes.md`; JSON round-trip rejects partial themes.
+- [X] **T-TUI-10** — `cargo test -p zero-tui --test golden`: five scenes across three sizes, text plus escape sequences.
+- [X] **T-TUI-11** — `a11y::tests`: scripted screen-reader session, no-animation, high contrast, text-only state.
+- [X] **T-TUI-12** — `image::tests`: Kitty, iTerm2, half-block, and none all resolve `image:<id>`; protocol detection.
+- [X] **T-TUI-13** — `modal::tests::an_agent_cannot_forge_a_modal_or_draw_into_it`; host-only approval/secret chrome; controls stripped.
+- [X] **T-TUI-14** — `status::tests`: idle/working, queue, approvals, WARN/STOPPED budget; mode change visible next frame.
+- [X] **T-TUI-15** — `nonblocking::tests`: 20 input events drained in <150 ms while two 800 ms jobs run.
+- [X] **T-ACT-01** — `record::tests::a_schema_test_rejects_a_missing_field`; `deny_unknown_fields`, namespacing, lint.
+- [X] **T-ACT-02** — `executor::tests::slash_and_implicit_forms_emit_identical_events`.
+- [X] **T-ACT-03** — `palette::tests`: denied actions carry the reason; fuzzy prefix and acronym search; categories grouped.
+- [X] **T-ACT-04** — `keys::tests::every_action_is_rebindable`; conflicts typed; per-surface defaults.
+- [X] **T-ACT-05** — `executor::tests::a_non_invocable_action_is_unreachable_by_the_agent`; `actions-lint` reports 6 agent-invocable.
+- [X] **T-ACT-06** — `executor::tests::replaying_a_request_applies_one_effect`.
+- [X] **T-ACT-07** — `executor::tests::rm_through_the_shell_prefix_is_blocked_by_the_deletion_guard`; `echo` still runs.
+- [X] **T-ACT-08** — `zero-daemon-app` worker ops refuse outside the daemon surface; `Ctrl+B` default binding; `the_draft_survives_the_handoff_round_trip`.
+- [X] **T-ACT-09** — `cargo run -p zero-actions --bin actions-lint` (17 registered, OK) and the CI step.
+- [X] **T-ACT-10** — `executor::tests::a_deterministic_action_makes_no_provider_call`; executor holds no provider.
+- [X] **T-ACT-11** — `executor::tests::the_audit_reconstructs_a_session_of_actions`: actor, surface, digest, verdict, outcome.
+- [X] **T-ACT-12** — `registry::tests::a_plugin_cannot_shadow_a_core_id`; unnamespaced ids refused.
 
 ## M4 — Core infrastructure and kernel
 
@@ -468,9 +488,10 @@ recorded frames.
 - **T-SCH-05 Usage windows.** Remaining capacity and reset time; schedule a
   resume. **Refs:** SCH-05, SCH-14, AR-06, USG-07. **Done:** simulated window resumes on reset.
 - **T-TOOL-01 Registry.** Metadata, deferral, and schema generation.
-  **Refs:** TOOL-01, TOOL-02, TOOL-06. **Done:** registry lint passes; core set is loaded.
+  **Refs:** TOOL-01, TOOL-06. **Done:** registry lint passes over every loaded tool;
+  metadata, deferral, and schema generation are covered.
 - **T-TOOL-02 Search.** BM25 over names, descriptions, arguments, tags, examples.
-  **Refs:** TOOL-02, TOOL-03. **Done:** relevance suite with a fixed corpus.
+  **Refs:** TOOL-03. **Done:** relevance suite with a fixed corpus.
 - **T-TOOL-03 Context activation.** File, directory, git, language, keyword, and
   recent-use rules. **Refs:** TOOL-03, TOOL-04, TOOL-05. **Done:** advisory-only test.
 - **T-TOOL-04 Cache-safe injection.** Append after the stable prefix.
@@ -483,6 +504,7 @@ recorded frames.
 - **T-KRN-02 Host requests.** Typed effects, policy gate, and no ambient
   authority. **Refs:** KRN-02, KRN-05, KRN-09, TOOL-12. **Done:** a Python file write is denied in
   plan mode.
+  **Complete when:** `KernelHost::shell` returns the command's real exit status and output and `delete_file` removes the file, every host request is permit-gated, and `cargo test -p zero-kernel --test host_gate` proves a denied request runs no effect and an allowed one does.
 - **T-KRN-03 Restart and rehydrate.** Log-driven rebuild and lost-work report.
   **Refs:** KRN-03, KRN-06. **Done:** kill kernel mid-cell, resume, report the loss.
 - **T-KRN-04 Limits and interruption.** Memory, CPU, output, duration, and
@@ -491,6 +513,7 @@ recorded frames.
 - **T-KRN-05 Preload and persistence.** Web tools, `tool_search`, `trash`, and
   adapters preloaded; state survives. **Refs:** KRN-05, KRN-02, KRN-03, KRN-04.
   **Done:** `%%bash` does not leak state; `%cd` persists.
+  **Complete when:** The preloaded `zero.web_search`, `zero.tool_search`, and `zero.trash` perform real host requests instead of raising `PermissionError`, `%cd` and Python state persist across cells, and `cargo test -p zero-kernel --test ipykernel` exercises one preloaded call end to end.
 - **T-AUT-01 Goals.** Objective, accounting, pause, clear. **Refs:** AUT-01.
   **Done:** a goal survives compaction and resume.
 - **T-AUT-02 Heartbeats.** User and agent heartbeats with control operations.
@@ -504,6 +527,9 @@ recorded frames.
 - **T-TSK-07 Plan seeding.** An approved plan seeds tasks and the progress view. **Refs:** TSK-07, TSK-13, TSK-01. **Done:** approving a plan creates its tasks exactly once.
 - **T-SCH-06 Durable queues.** Persist queues, resume after restart, and never duplicate an in-flight call. **Refs:** SCH-06, SCH-08, SCH-11. **Done:** kill and restart mid-queue yields one dispatch per call.
 - **T-TOOL-06 Tool telemetry.** Record surfaced, chosen, rejected, and failed tools. **Refs:** TOOL-06, TOOL-10, TOOL-12. **Done:** a rotation report exists; kernel and protocol routes log identically.
+- **T-TOOL-07 Core set.** Load `ipython`, `tool_search`, `trash`, `web_search`, and
+  `web_fetch` every turn and defer the rest. **Refs:** TOOL-02.
+  **Complete when:** `tool_registry_with_core()` returns `ipython`, `tool_search`, `trash`, `web_search`, and `web_fetch`, each callable through `call_with_permit` in one real `AgentLoop` turn, and a test fails if any of the five is removed.
 
 ## M4 closure
 
@@ -517,19 +543,23 @@ and [45541018098](https://github.com/Ruthvik-Anne/zero/actions/runs/45541018098)
 (scheduler), and [45546934655](https://github.com/Ruthvik-Anne/zero/actions/runs/45546934655)
 (tools), and [45549561333](https://github.com/Ruthvik-Anne/zero/actions/runs/45549561333)
 (kernel), and [45550911645](https://github.com/Ruthvik-Anne/zero/actions/runs/45550911645)
-(autonomy) are green on all eight jobs. M4 is closed: every task group is done.
+(autonomy) are green on all eight jobs. M4 is closed except for the core tool set
+and the kernel host/preload (T-TOOL-07, T-KRN-02, T-KRN-05): the audit found those
+substituted or stubbed, so they stay open. See `docs/failure-modes-audit.md`.
 
-| Task group | Status | Evidence |
-|---|---|---|
-| T-FS-01..T-FS-08 | done | `cargo test -p zero-fs`: handles/stale, atomic matrix, identity, watcher, leases, batch rollback/recovery, overlay merge. |
-| T-EDT-01..T-EDT-06 | done | `cargo test -p zero-fs`: all ops, fail-closed anchors, bounded receipts, 50-file undo, 1 GB O(edits) range edits, no-delete refusal. |
-| T-TSK-01..T-TSK-07 | done | `cargo test -p zero-tasks`: DAG/cycles, CAS journal replay, claims/fencing, limits/fairness, user queue, plan seeding. |
-| T-TODO-01..T-TODO-04 | done | `cargo test -p zero-tasks`: merged scopes, versioned agent tool with confirmation, keyboard-only capture, explicit links, review. |
-| T-LCK-01..T-LCK-04 | done | `cargo test -p zero-sched -p zero-fs`: Banker safety/atomic/aging/preemption, canonical + wound-wait + timeouts, 10,000 no-deadlock interleavings, election/partition/fenced handoff, degraded ordered fallback. |
-| T-SCH-01..T-SCH-06 | done | `cargo test -p zero-sched`: MLFQ aging/fair share, admission with Retry-After, budgets, backoff/breakers, usage windows, and the kill/restart queue test. |
-| T-TOOL-01..T-TOOL-06 | done | `cargo test -p zero-agent`: metadata/schema/deferral, BM25, advisory activation, cache-safe prefix hash, policy filtering/hygiene, telemetry rotation. |
-| T-KRN-01..T-KRN-05 | done | `cargo test -p zero-kernel`: real ipykernel round-trip, HMAC, host gate, kill/rehydrate, output cap and process guard, `%cd`/preload. |
-| T-AUT-01..T-AUT-04 | done | `cargo test -p zero-agent autonomy::`: goal survives compaction, heartbeats pause/resume, cron ticks coalesce with exclusive claims, limits stop a runaway run, cancellation cascades. |
+- [X] **T-FS-01..T-FS-08** — `cargo test -p zero-fs`: handles/stale, atomic matrix, identity, watcher, leases, batch rollback/recovery, overlay merge.
+- [X] **T-EDT-01..T-EDT-06** — `cargo test -p zero-fs`: all ops, fail-closed anchors, bounded receipts, 50-file undo, 1 GB O(edits) range edits, no-delete refusal.
+- [X] **T-TSK-01..T-TSK-07** — `cargo test -p zero-tasks`: DAG/cycles, CAS journal replay, claims/fencing, limits/fairness, user queue, plan seeding.
+- [X] **T-TODO-01..T-TODO-04** — `cargo test -p zero-tasks`: merged scopes, versioned agent tool with confirmation, keyboard-only capture, explicit links, review.
+- [X] **T-LCK-01..T-LCK-04** — `cargo test -p zero-sched -p zero-fs`: Banker safety/atomic/aging/preemption, canonical + wound-wait + timeouts, 10,000 no-deadlock interleavings, election/partition/fenced handoff, degraded ordered fallback.
+- [X] **T-SCH-01..T-SCH-06** — `cargo test -p zero-sched`: MLFQ aging/fair share, admission with Retry-After, budgets, backoff/breakers, usage windows, and the kill/restart queue test.
+- [X] **T-TOOL-01, T-TOOL-03..T-TOOL-06** — `cargo test -p zero-agent`: metadata/schema/deferral, BM25, advisory activation, cache-safe prefix hash, policy filtering/hygiene, telemetry rotation.
+- [X] **T-TOOL-02** — `bm25_ranks_the_relevant_tool_first` over the fixed `corpus()` fixture; search indexes names, tags, descriptions, examples, and arguments (`crates/zero-agent/src/tools.rs:103`).
+- [ ] **T-TOOL-07** — No core set: `tool_registry_with_core()` registers `echo` and `read_file`; `ipython`, `tool_search`, `trash`, `web_search`, `web_fetch` are absent (`crates/zero-agent/src/lib.rs:129`). See `docs/failure-modes-audit.md` P0-1.
+- [X] **T-KRN-01, T-KRN-03, T-KRN-04** — `cargo test -p zero-kernel`: real ipykernel round-trip, HMAC, kill/rehydrate, output cap and process guard.
+- [-] **T-KRN-02** — Host gate exists, but `KernelHost::shell` and `delete_file` run `|| Ok(())` after the permit, so they report success without an effect (`crates/zero-kernel/src/host.rs:40-52`).
+- [-] **T-KRN-05** — Preload installs `zero.*` stubs that raise `PermissionError` (`crates/zero-kernel/src/jupyter.rs:276-303`); no web/`tool_search`/`trash` adapter is callable.
+- [X] **T-AUT-01..T-AUT-04** — `cargo test -p zero-agent autonomy::`: goal survives compaction, heartbeats pause/resume, cron ticks coalesce with exclusive claims, limits stop a runaway run, cancellation cascades.
 
 ## M5 — Projects, credentials, and secrets
 
@@ -566,6 +596,7 @@ and [45541018098](https://github.com/Ruthvik-Anne/zero/actions/runs/45541018098)
 - **T-CRT-06 Unattended unlock.** TPM, DPAPI machine scope, `systemd-creds`, or
   per-session entry. **Refs:** CRT-06, CRT-09. **Done:** daemon starts unattended on a
   machine-bound key.
+  **Complete when:** DPAPI machine scope on Windows, TPM/systemd-creds on Linux, and Keychain on macOS each start the daemon unattended in CI or a VM, a key blob copied from another machine is refused, and the per-platform result is recorded in `docs/m5-evidence.md`.
 - **T-SEC-01 Vault format.** AEAD with AAD binding tag, scope, and project;
   index without values. **Refs:** SEC-01, SEC-04. **Done:** tampering with AAD fails to
   decrypt.
@@ -581,6 +612,7 @@ and [45541018098](https://github.com/Ruthvik-Anne/zero/actions/runs/45541018098)
 - **T-SEC-05 Prompt model and UI.** One host-side request model rendered on every
   surface, with masked entry. **Refs:** SEC-05, SEC-03. **Done:** the TUI modal works; the
   agent cannot draw it.
+  **Complete when:** One host-side prompt request renders with masked entry on TUI, desktop, web, and Android from the same payload, and a test proves an agent-originated draw or dismissal is refused and audited.
 - **T-SEC-06 Audit and modes.** Request, approval, substitution, rotation,
   revocation; action class behavior. **Refs:** SEC-06, SEC-09, SEC-15. **Done:** audit
   rows contain tags, never values.
@@ -597,6 +629,7 @@ and [45541018098](https://github.com/Ruthvik-Anne/zero/actions/runs/45541018098)
 - **T-SEC-11 Sign-in flows.** OpenCode Console OAuth and ChatGPT documented flow,
   with the terms gate. **Refs:** SEC-11, PRV-09, PRV-10, CRT-05. **Done:** tokens land in
   the store; an undocumented flow is disabled with the reason.
+  **Complete when:** A real device-flow login against the live Console stores tokens in the vault, refresh and logout work, and an undocumented flow is refused with a typed reason naming the documented alternative - recorded in `docs/m5-evidence.md`.
 
 ## M5 closure
 
@@ -609,14 +642,12 @@ hosted runs
 (secrets), and [45559701189](https://github.com/Ruthvik-Anne/zero/actions/runs/45559701189)
 (native keychain on Windows and Linux, 10/10 jobs), and [45563857571](https://github.com/Ruthvik-Anne/zero/actions/runs/45563857571) (M5 closure and the first M6 slices, 10/10 jobs) are green.
 
-| Task group | Status | Evidence |
-|---|---|---|
-| T-PRJ-01..T-PRJ-06 | done | `cargo test -p zero-agent project::`: key/identity, creation/gitignore, moves/copies, replaced key, layout migration, mesh bindings. |
-| T-CRT-01 | done | `cargo test -p zero-secrets keychain::`: native round trip through Windows Credential Manager and Linux Secret Service, with `ZERO_REQUIRE_KEYCHAIN=1` in the dedicated `keychain` CI jobs; encrypted fallback when the OS store is absent. |
-| T-CRT-02..06 | done | `cargo test -p zero-secrets`: encrypted fallback, accounts, scrubbed env/refresh lock, import/trash, machine-bound unattended unlock. |
-| T-SEC-01..04, 06..10 | done | `cargo test -p zero-secrets vault::` and `flows::`: vault AAD/tamper, scopes/bindings/expiry, placeholders/transport, audit, `.env`, file+history scan with rotation offer, leakage sinks, headless queue. |
-| T-SEC-05 | done | `secret_prompts_are_host_issued_and_masked`: host-issued masked model; `the_secret_prompt_renders_on_every_surface_and_only_the_host_can_open_it` plus `the_secret_modal_is_masked_and_host_only`: TUI modal and desktop/web/Android controller payload, forged prompts refused. |
-| T-SEC-11 | done | `the_opencode_device_flow_resolves_the_url_and_polls`, `chatgpt_callback_is_validated_and_the_code_is_exchanged`, `a_forged_callback_state_is_refused`: OpenCode Console device flow and ChatGPT loopback PKCE; `a_flow_cannot_start_when_its_terms_do_not_allow_it`: terms gate before any request; tokens in the encrypted store. |
+- [X] **T-PRJ-01..T-PRJ-06** — `cargo test -p zero-agent project::`: key/identity, creation/gitignore, moves/copies, replaced key, layout migration, mesh bindings.
+- [X] **T-CRT-01** — `cargo test -p zero-secrets keychain::`: native round trip through Windows Credential Manager and Linux Secret Service, with `ZERO_REQUIRE_KEYCHAIN=1` in the dedicated `keychain` CI jobs; encrypted fallback when the OS store is absent.
+- [X] **T-CRT-02..06** — `cargo test -p zero-secrets`: encrypted fallback, accounts, scrubbed env/refresh lock, import/trash, machine-bound unattended unlock.
+- [X] **T-SEC-01..04, 06..10** — `cargo test -p zero-secrets vault::` and `flows::`: vault AAD/tamper, scopes/bindings/expiry, placeholders/transport, audit, `.env`, file+history scan with rotation offer, leakage sinks, headless queue.
+- [-] **T-SEC-05** — `secret_prompts_are_host_issued_and_masked`: host-issued masked model; `the_secret_prompt_renders_on_every_surface_and_only_the_host_can_open_it` plus `the_secret_modal_is_masked_and_host_only`: TUI modal and desktop/web/Android controller payload, forged prompts refused.
+- [ ] **T-SEC-11** — `the_opencode_device_flow_resolves_the_url_and_polls`, `chatgpt_callback_is_validated_and_the_code_is_exchanged`, `a_forged_callback_state_is_refused`: OpenCode Console device flow and ChatGPT loopback PKCE; `a_flow_cannot_start_when_its_terms_do_not_allow_it`: terms gate before any request; tokens in the encrypted store.
 
 ## M6 — Web, MCP, doctor, monitors, security review
 
@@ -648,12 +679,13 @@ hosted runs
   schema bounds. **Refs:** MCP-01..MCP-05. **Done:** fixtures for both revisions.
 - **T-MCP-02 Transports.** stdio and Streamable HTTP, legacy shim off by default.
   **Refs:** MCP-02, MCP-06, MCP-17. **Done:** stdio launches scrubbed.
+  **Complete when:** A stdio client and a Streamable HTTP client each complete `tools/list` and `tools/call` against a reference server in `cargo test -p zero-mcp`, and the legacy shim is refused unless explicitly enabled.
 - **T-MCP-03 MRTR and elicitation.** `input_required` retry and URL-mode
   sensitivity. **Refs:** MCP-03, MCP-07, MCP-08. **Done:** form-mode credential refusal.
 - **T-MCP-04 Tasks.** Poll, update, cancel, TTL, bearer-secret handling.
   **Refs:** MCP-04, MCP-09. **Done:** task lifecycle fixture.
 - **T-MCP-05 Events.** Poll, push, webhook, cursors, signatures, TTL.
-  **Refs:** MCP-05, MCP-10. **Done:** replay and signature tests.
+  **Refs:** MCP-10. **Done:** replay and signature tests.
 - **T-MCP-06 Apps and extensions.** `ui://` sandbox, CSP, navigation block,
   unknown-extension tolerance. **Refs:** MCP-06, MCP-11, MCP-12. **Done:** a hostile app
   cannot navigate the host.
@@ -673,6 +705,9 @@ hosted runs
   single-tool and search/execute shapes, executor bridge with per-call policy,
   name sanitization. **Refs:** MCP-20. **Done:** generated stubs and a bridged
   multi-call program return only the final result.
+- **T-MCP-13 Schemas.** Validate JSON Schema 2020-12 input and output with `$ref`
+  resolution and bounds on composition. **Refs:** MCP-05.
+  **Complete when:** `cargo test -p zero-mcp schema` rejects invalid input and output against a 2020-12 schema using `$ref` and `allOf`/`anyOf`/`oneOf`, accepts a valid instance, and fails if validation is removed.
 - **T-DOC-01 Doctor binary.** Independent executable with a plugin-free core.
   **Refs:** DOC-01, DOC-09. **Done:** runs with the daemon dead.
 - **T-DOC-02 Checks.** Versions, config, keys, workers, kernel, auth, network,
@@ -699,6 +734,7 @@ hosted runs
 - **T-SR-05 Sandbox execution.** No network, allowlisted env, read-only target,
   scratch-only writes, resource caps, promotion rules. **Refs:** SR-05, SR-09, SR-10, TRU-07.
   **Done:** an escape attempt is blocked and reported.
+  **Complete when:** A review run executes in an OS-confined sandbox with no network, a read-only target, and scratch-only writes on Windows and Linux, a fixture that writes the target or opens a socket is blocked by the OS, and the block is recorded in `docs/m6-evidence.md`.
 - **T-SR-06 Reports.** Derived from records only, with coverage and budget gaps.
   **Refs:** SR-06, SR-14. **Done:** prose and JSON agree in a fixture.
 - **T-SR-07 Fixture suite.** Vulnerable, clean, and partial-coverage repos.
@@ -714,49 +750,48 @@ hosted runs
 M6 is closed: every web, MCP, doctor, monitor, and security-review task is
 implemented and verified. Evidence: `docs/m6-evidence.md`; hosted runs [45563857571](https://github.com/Ruthvik-Anne/zero/actions/runs/45563857571), [45565878012](https://github.com/Ruthvik-Anne/zero/actions/runs/45565878012), [45570302744](https://github.com/Ruthvik-Anne/zero/actions/runs/45570302744), [45575132889](https://github.com/Ruthvik-Anne/zero/actions/runs/45575132889), and [45587668887](https://github.com/Ruthvik-Anne/zero/actions/runs/45587668887) are green on all ten jobs.
 
-| Task group | Status | Evidence |
-|---|---|---|
-| T-WEB-01 | done | `cargo test -p zero-web`: parallel adapters, RRF k=60, URL/title dedupe, per-engine failure isolation, health skip. |
-| T-WEB-02 | done | `cargo test -p zero-web`: 19-case filter matrix (freshness, domains, categories, substrings), fail-closed dates, provenance with source. |
-| T-WEB-03 | done | `cargo test -p zero-web`: SQLite FTS5 cache with per-category TTL and cache age, rate limit/backoff/breaker, reserve engine, CAPTCHA benching. |
-| T-WEB-09 | done | `cargo test -p zero-web`: egress guard blocks metadata/loopback/private/link-local/ULA, refuses bad schemes and userinfo, pins every resolved address, re-checks redirects, and scans for secrets. |
-| T-WEB-11 | done | `cargo test -p zero-web`: budget admission before spend (pages/bytes/cost/requests), overflow-safe, and untrusted-content envelope with breakout escaping and truncation. |
-| T-WEB-10 | done | `cargo test -p zero-web`: ZIP inspection/extraction rejects zip-slip, absolute/drive/UNC paths, symlinks, encrypted entries, count/size/ratio/depth bombs; mutated-header corpus stays typed. |
-| T-WEB-06 | done | `cargo test -p zero-web`: persistent BFS crawl with robots/sitemaps, path/byte/page limits, retries, robots-blocked separation, and kill-and-resume without refetching. |
-| T-WEB-07 | done | `cargo test -p zero-web`: URL map from sitemaps/links with canonical dedupe and limits; JSON/HTML extraction validates against the schema subset and re-validates the result. |
-| T-WEB-04 | done | `cargo test -p zero-web`: reader-mode HTML to Markdown plus DOCX/XLSX/PPTX/EPUB/PDF/CSV/JSON fixture corpus, zip-bomb and encrypted-PDF refusal, caps. |
-| T-WEB-08 | done | `cargo test -p zero-web`: CDP session drives navigate/click/type/wait/evaluate/screenshot/download with egress, duration, size, and path confinement. |
-| T-WEB-05 | done | `cargo test -p zero-web`: system-browser discovery, checksummed install, per-session profiles, headless `--dump-dom` with timeout/caps; real Chrome rendered a JS-only page. |
-| T-DOC-01 | done | `cargo test -p zero-doctor`: plugin-free core and binary run with the daemon dead; JSON and version paths. |
-| T-DOC-02 | done | `cargo test -p zero-doctor`: 13 named checks over an injectable context, pass/fail fixture per check, redaction-safe details, no daemon or network access. |
-| T-DOC-03 | done | `cargo test -p zero-doctor`: 75 playbooks (one per stable code), exhaustive triage/fault-injection tests, destructive-action guard. |
-| T-DOC-04 | done | `cargo test -p zero-doctor`: plan/policy, dry-run preview, snapshot + reversible apply, rollback on injected failure, idempotent repeat. |
-| T-DOC-05 | done | `cargo test -p zero-doctor`: timeline from JSONL/tab artifacts; offline bundle excludes vault/keys/credentials and scans clean for injected secrets. |
-| T-DOC-06 | done | `cargo test -p zero-doctor`: `diagnose`/`plan`/`apply` tools plus turn gate; hidden failing checks return `zero.pol.ask`, fabricated or mismatched reports are refused. |
-| T-SR-01 | done | `cargo test -p zero-review`: guidance/audit gate, trust-boundary seeding, one unit per surface/boundary/subsystem/class, ledger validation. |
-| T-SR-02 | done | `cargo test -p zero-review`: canonical refs, strict transition/history rules, quick/standard/deep profiles with partial labeling, findings/ledger JSON validators. |
-| T-SR-03 | done | `cargo test -p zero-review`: hunting waves with evidence bar, independent critic, planted-bug confirmation, and ledger transitions. |
-| T-SR-04 | done | `cargo test -p zero-review`: verifier quorum, evidence re-read and false-positive rejection, fingerprint invalidation, severity caps. |
-| T-SR-07 | done | `cargo test -p zero-review`: vulnerable/clean/partial golden runs; partial coverage and blocked units reported; fingerprint edit defers a carried confirmation. |
-| T-SR-05 | done | `cargo test -p zero-review`: sandbox availability gate refuses unconfined runs, policy blocks env/network/path escapes, scratch/promotion checks. |
-| T-SR-06 | done | `cargo test -p zero-review`: REPORT/FINDINGS-DETAIL/NEEDS-VALIDATION derived only from records; consistency check proves prose and JSON agree. |
-| T-MCP-01 | done | `cargo test -p zero-mcp`: stateless JSON-RPC client, both revisions, `resultType`, TTL cache + invalidation, schema bounds; 14 integration tests over two fixtures. |
-| T-MCP-02 | done | `cargo test -p zero-mcp`: stdio with a scrubbed child environment and timeouts, loopback JSON/SSE HTTP with session id, legacy shim refused by default. |
-| T-MCP-03 | done | `cargo test -p zero-mcp`: one MRTR retry with `inputResponses`/`requestState`, form-mode credential refusal, URL mode returned for host approval. |
-| T-MCP-04 | done | `cargo test -p zero-mcp`: task lifecycle via `tasks/get|update|cancel`, `resultType: task` wired to `ToolCallOutcome`, TTL/poll budgets, bearer task IDs redacted everywhere. |
-| T-MCP-05 | done | `cargo test -p zero-mcp`: cursor polling with resync-required, TTL renewal, HMAC-SHA256 webhook verification, replay window and dedupe. |
-| T-MCP-06 | done | `cargo test -p zero-mcp`: `ui://` sandbox (allow-scripts only), strict CSP with escaped srcdoc, navigation/popup/form/download blocks, unknown-extension tolerance. |
-| T-MCP-07 | done | `cargo test -p zero-mcp`: OAuth 2.1 + PKCE S256 + resource indicators + issuer equality + CIMD; token theft across servers fails; token values never printed. |
-| T-MCP-08 | done | `cargo test -p zero-mcp`: schema pinning asks on change, destructive defaults matrix, response/timeout caps, resource SSRF refusal, replay guard. |
-| T-MCP-09 | done | `cargo test -p zero-mcp`: `@` resource refs resolve after restart from a persisted store, slash prompts bind arguments, local completions are sorted/capped. |
-| T-MCP-10 | done | `cargo test -p zero-mcp`: server disabled by default; enabling exposes tools/sessions/events; editor flow lists, prompts, and streams an event; destructive prompt annotated. |
-| T-MCP-11 | done | `cargo test -p zero-mcp`: conformance fixtures for both revisions, typed rejection of bad ids/schema/revisions, suite runs in CI. |
-| T-MCP-12 | done | `cargo test -p zero-mcp`: TS/Python code API, single-tool and search/execute shapes, name sanitization, policy bridge returning only the final result. |
-| T-MON-02 | done | `cargo test -p zero-agent monitor`: line streaming, burst coalescing without loss, stderr logs only, env scrub, mute/stop, caps. |
-| T-MON-03 | done | `cargo test -p zero-agent monitor`: declarative manifest, policy allowlists/source checks, skill-triggered start, idempotent start and stop_all. |
-| T-MON-04 | done | `cargo test -p zero-agent monitor`: journal-based restart policy; resume/teleport skip by default and restart only with fresh per-monitor confirmation. |
-| T-SR-08 | done | `cargo test -p zero-agent audit`: validated run under `.zero/audits/run-N`, five canonical outputs, idempotent unit tasks visible on the panel, SR-16 profile refusal. |
-| - | M6 is closed | Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green. |
+- [X] **T-WEB-01** — `cargo test -p zero-web`: parallel adapters, RRF k=60, URL/title dedupe, per-engine failure isolation, health skip.
+- [X] **T-WEB-02** — `cargo test -p zero-web`: 19-case filter matrix (freshness, domains, categories, substrings), fail-closed dates, provenance with source.
+- [X] **T-WEB-03** — `cargo test -p zero-web`: SQLite FTS5 cache with per-category TTL and cache age, rate limit/backoff/breaker, reserve engine, CAPTCHA benching.
+- [X] **T-WEB-09** — `cargo test -p zero-web`: egress guard blocks metadata/loopback/private/link-local/ULA, refuses bad schemes and userinfo, pins every resolved address, re-checks redirects, and scans for secrets.
+- [X] **T-WEB-11** — `cargo test -p zero-web`: budget admission before spend (pages/bytes/cost/requests), overflow-safe, and untrusted-content envelope with breakout escaping and truncation.
+- [X] **T-WEB-10** — `cargo test -p zero-web`: ZIP inspection/extraction rejects zip-slip, absolute/drive/UNC paths, symlinks, encrypted entries, count/size/ratio/depth bombs; mutated-header corpus stays typed.
+- [X] **T-WEB-06** — `cargo test -p zero-web`: persistent BFS crawl with robots/sitemaps, path/byte/page limits, retries, robots-blocked separation, and kill-and-resume without refetching.
+- [X] **T-WEB-07** — `cargo test -p zero-web`: URL map from sitemaps/links with canonical dedupe and limits; JSON/HTML extraction validates against the schema subset and re-validates the result.
+- [X] **T-WEB-04** — `cargo test -p zero-web`: reader-mode HTML to Markdown plus DOCX/XLSX/PPTX/EPUB/PDF/CSV/JSON fixture corpus, zip-bomb and encrypted-PDF refusal, caps.
+- [X] **T-WEB-08** — `cargo test -p zero-web`: CDP session drives navigate/click/type/wait/evaluate/screenshot/download with egress, duration, size, and path confinement.
+- [X] **T-WEB-05** — `cargo test -p zero-web`: system-browser discovery, checksummed install, per-session profiles, headless `--dump-dom` with timeout/caps; real Chrome rendered a JS-only page.
+- [X] **T-DOC-01** — `cargo test -p zero-doctor`: plugin-free core and binary run with the daemon dead; JSON and version paths.
+- [X] **T-DOC-02** — `cargo test -p zero-doctor`: 13 named checks over an injectable context, pass/fail fixture per check, redaction-safe details, no daemon or network access.
+- [X] **T-DOC-03** — `cargo test -p zero-doctor`: 75 playbooks (one per stable code), exhaustive triage/fault-injection tests, destructive-action guard.
+- [X] **T-DOC-04** — `cargo test -p zero-doctor`: plan/policy, dry-run preview, snapshot + reversible apply, rollback on injected failure, idempotent repeat.
+- [X] **T-DOC-05** — `cargo test -p zero-doctor`: timeline from JSONL/tab artifacts; offline bundle excludes vault/keys/credentials and scans clean for injected secrets.
+- [X] **T-DOC-06** — `cargo test -p zero-doctor`: `diagnose`/`plan`/`apply` tools plus turn gate; hidden failing checks return `zero.pol.ask`, fabricated or mismatched reports are refused.
+- [X] **T-SR-01** — `cargo test -p zero-review`: guidance/audit gate, trust-boundary seeding, one unit per surface/boundary/subsystem/class, ledger validation.
+- [X] **T-SR-02** — `cargo test -p zero-review`: canonical refs, strict transition/history rules, quick/standard/deep profiles with partial labeling, findings/ledger JSON validators.
+- [X] **T-SR-03** — `cargo test -p zero-review`: hunting waves with evidence bar, independent critic, planted-bug confirmation, and ledger transitions.
+- [X] **T-SR-04** — `cargo test -p zero-review`: verifier quorum, evidence re-read and false-positive rejection, fingerprint invalidation, severity caps.
+- [X] **T-SR-07** — `cargo test -p zero-review`: vulnerable/clean/partial golden runs; partial coverage and blocked units reported; fingerprint edit defers a carried confirmation.
+- [-] **T-SR-05** — `cargo test -p zero-review`: sandbox availability gate refuses unconfined runs, policy blocks env/network/path escapes, scratch/promotion checks.
+- [X] **T-SR-06** — `cargo test -p zero-review`: REPORT/FINDINGS-DETAIL/NEEDS-VALIDATION derived only from records; consistency check proves prose and JSON agree.
+- [X] **T-MCP-01** — `cargo test -p zero-mcp`: stateless JSON-RPC client, both revisions, `resultType`, TTL cache + invalidation, schema bounds; 14 integration tests over two fixtures.
+- [-] **T-MCP-02** — `cargo test -p zero-mcp`: stdio with a scrubbed child environment and timeouts, loopback JSON/SSE HTTP with session id, legacy shim refused by default.
+- [X] **T-MCP-03** — `cargo test -p zero-mcp`: one MRTR retry with `inputResponses`/`requestState`, form-mode credential refusal, URL mode returned for host approval.
+- [X] **T-MCP-04** — `cargo test -p zero-mcp`: task lifecycle via `tasks/get|update|cancel`, `resultType: task` wired to `ToolCallOutcome`, TTL/poll budgets, bearer task IDs redacted everywhere.
+- [X] **T-MCP-05** — `cargo test -p zero-mcp`: cursor polling with resync-required, TTL renewal, HMAC-SHA256 webhook verification, replay window and dedupe.
+- [ ] **T-MCP-13** — No JSON Schema 2020-12 validation: `zero-mcp/src/schema.rs` enforces size/depth/node bounds and hashes only; full validation and `$ref` are explicitly deferred (`schema.rs:5-7`). See `docs/failure-modes-audit.md` P0-5.
+- [X] **T-MCP-06** — `cargo test -p zero-mcp`: `ui://` sandbox (allow-scripts only), strict CSP with escaped srcdoc, navigation/popup/form/download blocks, unknown-extension tolerance.
+- [X] **T-MCP-07** — `cargo test -p zero-mcp`: OAuth 2.1 + PKCE S256 + resource indicators + issuer equality + CIMD; token theft across servers fails; token values never printed.
+- [X] **T-MCP-08** — `cargo test -p zero-mcp`: schema pinning asks on change, destructive defaults matrix, response/timeout caps, resource SSRF refusal, replay guard.
+- [X] **T-MCP-09** — `cargo test -p zero-mcp`: `@` resource refs resolve after restart from a persisted store, slash prompts bind arguments, local completions are sorted/capped.
+- [X] **T-MCP-10** — `cargo test -p zero-mcp`: server disabled by default; enabling exposes tools/sessions/events; editor flow lists, prompts, and streams an event; destructive prompt annotated.
+- [X] **T-MCP-11** — `cargo test -p zero-mcp`: conformance fixtures for both revisions, typed rejection of bad ids/schema/revisions, suite runs in CI.
+- [X] **T-MCP-12** — `cargo test -p zero-mcp`: TS/Python code API, single-tool and search/execute shapes, name sanitization, policy bridge returning only the final result.
+- [X] **T-MON-02** — `cargo test -p zero-agent monitor`: line streaming, burst coalescing without loss, stderr logs only, env scrub, mute/stop, caps.
+- [X] **T-MON-03** — `cargo test -p zero-agent monitor`: declarative manifest, policy allowlists/source checks, skill-triggered start, idempotent start and stop_all.
+- [X] **T-MON-04** — `cargo test -p zero-agent monitor`: journal-based restart policy; resume/teleport skip by default and restart only with fresh per-monitor confirmation.
+- [X] **T-SR-08** — `cargo test -p zero-agent audit`: validated run under `.zero/audits/run-N`, five canonical outputs, idempotent unit tasks visible on the panel, SR-16 profile refusal.
+- **Hosted CI** — Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green.
 ## M7 — Halcyon, model pool, usage, auto-resume
 
 - **T-HAL-01 Discovery and trust.** Nearest-file rule, symlink rejection, and
@@ -806,38 +841,40 @@ implemented and verified. Evidence: `docs/m6-evidence.md`; hosted runs [45563857
   replaying effects.
 
 - **T-PRV-05 Console provider.** OpenCode Console with `oc_sk_` keys and Go usage. **Refs:** PRV-05, PRV-06, PRV-09. **Done:** a paid key routes a turn; an invalid key fails with the documented code.
+  **Complete when:** A `zero-model` adapter routes a real turn with an `oc_sk_` Console key, an invalid key fails with the documented error code, and Go-format usage lands in the usage ledger - recorded in `docs/m7-evidence.md`.
 - **T-PRV-06 Catalogue refresh.** Refresh with a recorded source and keep an offline copy. **Refs:** PRV-06, PRV-08, PRV-01. **Done:** offline start uses the cached catalogue.
+  **Complete when:** A refresh run pulls the catalogue from a recorded source URL and stamps the source and time, and a second run with networking disabled starts from the cached copy - recorded in `docs/m7-evidence.md`.
 - **T-MDL-08 Model data freshness.** Scheduled refresh with a source and a drift report. **Refs:** MDL-08, MDL-15, MDL-01. **Done:** a stale table warns instead of routing on it silently.
 
 ## M7 closure
 
 M7 is closed: every Halcyon, model-pool, usage-budget, and auto-resume task is
-implemented and verified.
-Evidence: `docs/m7-evidence.md`.
+implemented and verified. The two provider tasks below have no recorded evidence
+and stay open. Evidence: `docs/m7-evidence.md`.
 
-| Task group | Status | Evidence |
-|---|---|---|
-| T-HAL-01 | done | `cargo test -p zero-halcyon`: distance-based discovery, immediate child, same-distance conflicts disabled, symlink/junction refusal, trust inertness. |
-| T-USG-01 | done | `cargo test -p zero-sched usage_ledger`: append-only events, two-device union with no conflict, idempotent merge, attribution and totals. |
-| T-HAL-02 | done | `cargo test -p zero-halcyon`: Ed25519 over canonical bytes, pinned key id, expiry/skew, project binding; copied repo needs its own signed file. |
-| T-USG-02 | done | `cargo test -p zero-sched cost_budget`: inclusive warn/stop budgets with deterministic scope precedence; stop halts dispatch; surface snapshots agree; CSV/JSON export. |
-| T-HAL-03 | done | `cargo test -p zero-halcyon`: user-only keygen/sign/pin/rotate/revoke, Argon2id+AES-GCM sealed keys, revocation checked before pin; agent denied. |
-| T-USG-03 | done | `cargo test -p zero-sched cost_audit`: spend analysis, bounded evidence-backed proposals, dry-run default, apply-only-with-flag, rollback. |
-| T-HAL-04 | done | `cargo test -p zero-halcyon`: PATH/PATHEXT detection, version negotiation, missing/old adapter install guidance; no execution. |
-| T-AR-02 | done | `cargo test -p zero-agent resume`: 56-cell cause/state matrix, bounded backoff, device prompt, budget refusal, child resume on Auto only. |
-| T-MDL-02 | done | `cargo test -p zero-model classify`: nine work classes with capability floors; security/destructive refuse any downgrade; cheapest-above-floor selection. |
-| T-HAL-05 | done | `cargo test -p zero-halcyon`: gap/check/handover record; joker/epb-only routing; run without tkb check refused; finish idempotent. |
-| T-AR-03 | done | `cargo test -p zero-agent resume`: safe-boundary pause, wait/resume/refuse matrix, generation/sequence resume with no effect replay. |
-| T-HAL-06 | done | `cargo test -p zero-halcyon`: exactly four flags, boolean-only parsing, project can only disable; flags never bypass discovery/verification. |
-| T-MDL-04 | done | `cargo test -p zero-model roles`: six roles with seeded defaults, pin/upgrade/fallback precedence, floor enforcement; subagent uses role default. |
-| T-HAL-07 | done | `cargo test -p zero-halcyon`: two-way todo sync, idempotent push, offline queue, stale-version conflicts visible as items. |
-| T-MDL-03 | done | `cargo test -p zero-model router`: cheapest-above-floor routing, overrides/privacy/deprecation/budget, tier escalation with bounded evidence, never downgrade. |
-| T-MDL-06 | done | `cargo test -p zero-model decision`: append-only turn records with model/version/params/reason/cost; strict audit reconstruction with gaps; ledger mismatch. |
-| T-MDL-08 | done | `cargo test -p zero-model freshness`: fresh/stale/expired gate, stale routing warns (never silent), refresh drift report with source/time. |
-| T-MDL-07 | done | `cargo test -p zero-model measured`: sample minimums, evidence-threshold switches, deterministic exploration, reconciliation and budget gate. |
-| T-MDL-05 | done | `cargo test -p zero-model translation`: canonical transcript, OpenAI/Anthropic/Gemini mapping with recorded drops, tool ID preservation across escalation. |
-| T-MDL-01 | done | `cargo test -p zero-model pool`: seeded pool with dated source refs, validated limits/costs/grades, local and deprecated entries, to_pool conversion. |
-| - | M7 is closed | Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green. |
+- [X] **T-HAL-01** — `cargo test -p zero-halcyon`: distance-based discovery, immediate child, same-distance conflicts disabled, symlink/junction refusal, trust inertness.
+- [X] **T-USG-01** — `cargo test -p zero-sched usage_ledger`: append-only events, two-device union with no conflict, idempotent merge, attribution and totals.
+- [X] **T-HAL-02** — `cargo test -p zero-halcyon`: Ed25519 over canonical bytes, pinned key id, expiry/skew, project binding; copied repo needs its own signed file.
+- [X] **T-USG-02** — `cargo test -p zero-sched cost_budget`: inclusive warn/stop budgets with deterministic scope precedence; stop halts dispatch; surface snapshots agree; CSV/JSON export.
+- [X] **T-HAL-03** — `cargo test -p zero-halcyon`: user-only keygen/sign/pin/rotate/revoke, Argon2id+AES-GCM sealed keys, revocation checked before pin; agent denied.
+- [X] **T-USG-03** — `cargo test -p zero-sched cost_audit`: spend analysis, bounded evidence-backed proposals, dry-run default, apply-only-with-flag, rollback.
+- [X] **T-HAL-04** — `cargo test -p zero-halcyon`: PATH/PATHEXT detection, version negotiation, missing/old adapter install guidance; no execution.
+- [X] **T-AR-02** — `cargo test -p zero-agent resume`: 56-cell cause/state matrix, bounded backoff, device prompt, budget refusal, child resume on Auto only.
+- [X] **T-MDL-02** — `cargo test -p zero-model classify`: nine work classes with capability floors; security/destructive refuse any downgrade; cheapest-above-floor selection.
+- [X] **T-HAL-05** — `cargo test -p zero-halcyon`: gap/check/handover record; joker/epb-only routing; run without tkb check refused; finish idempotent.
+- [X] **T-AR-03** — `cargo test -p zero-agent resume`: safe-boundary pause, wait/resume/refuse matrix, generation/sequence resume with no effect replay.
+- [X] **T-HAL-06** — `cargo test -p zero-halcyon`: exactly four flags, boolean-only parsing, project can only disable; flags never bypass discovery/verification.
+- [X] **T-MDL-04** — `cargo test -p zero-model roles`: six roles with seeded defaults, pin/upgrade/fallback precedence, floor enforcement; subagent uses role default.
+- [X] **T-HAL-07** — `cargo test -p zero-halcyon`: two-way todo sync, idempotent push, offline queue, stale-version conflicts visible as items.
+- [X] **T-MDL-03** — `cargo test -p zero-model router`: cheapest-above-floor routing, overrides/privacy/deprecation/budget, tier escalation with bounded evidence, never downgrade.
+- [X] **T-MDL-06** — `cargo test -p zero-model decision`: append-only turn records with model/version/params/reason/cost; strict audit reconstruction with gaps; ledger mismatch.
+- [X] **T-MDL-08** — `cargo test -p zero-model freshness`: fresh/stale/expired gate, stale routing warns (never silent), refresh drift report with source/time.
+- [X] **T-MDL-07** — `cargo test -p zero-model measured`: sample minimums, evidence-threshold switches, deterministic exploration, reconciliation and budget gate.
+- [X] **T-MDL-05** — `cargo test -p zero-model translation`: canonical transcript, OpenAI/Anthropic/Gemini mapping with recorded drops, tool ID preservation across escalation.
+- [X] **T-MDL-01** — `cargo test -p zero-model pool`: seeded pool with dated source refs, validated limits/costs/grades, local and deprecated entries, to_pool conversion.
+- **Hosted CI** — Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green.
+- [ ] **T-PRV-05** — No `oc_sk_` Console adapter or Go-usage evidence exists in `zero-model` or `docs/m7-evidence.md`.
+- [ ] **T-PRV-06** — No recorded-source refresh run or offline-cached start is recorded in `docs/m7-evidence.md`.
 ## M8 — Mesh, teleport, self-improvement
 
 - **T-MESH-01 Identity.** Device key, approval flow, join tokens, rotation.
@@ -853,9 +890,11 @@ Evidence: `docs/m7-evidence.md`.
   **Refs:** MESH-05. **Done:** a relay cannot read payloads.
 - **T-MESH-06 Join UX.** QR and short code. **Refs:** MESH-06, MESH-07. **Done:** join in
   under a minute on two devices.
+  **Complete when:** Two devices pair by QR and by short code in under 60 seconds wall clock, and both timings plus the paired peer IDs are recorded in `docs/mesh.md`.
 - **T-MESH-07 Transport spike.** Userspace TCP/IP versus datagram streams; record
   the decision. **Refs:** MESH-07, MESH-01. **Done:** a prototype moves a session stream
   over the overlay.
+  **Complete when:** `docs/mesh.md` records the transport decision with measured latency and throughput on loopback and LAN, and a test moves a real session stream between two peers over the chosen transport.
 - **T-MESH-08 Revocation and partition tests.** **Refs:** MESH-08, MESH-09,
   LCK-10. **Done:** partitioned minority cannot write; revocation propagates.
 - **T-MESH-09 Presence and cost.** Online/offline only, battery and metered
@@ -891,35 +930,36 @@ Evidence: `docs/m7-evidence.md`.
 
 - **T-TSK-06 Mesh task replication.** One writer per task across devices with fenced leases. **Refs:** TSK-06, TSK-10, LCK-07. **Done:** two devices cannot run the same task.
 - **T-SCH-07 Distributed limits.** Share one credential's limit through the owning node, with a conservative offline share. **Refs:** SCH-07, SCH-12, SCH-13. **Done:** two devices do not exceed the limit together.
+  **Complete when:** A test with two devices sharing one credential proves the combined request rate never exceeds the limit while the owning node is reachable, and the offline fallback share is conservative - recorded in `docs/m8-evidence.md`.
 
 ## M8 closure
 
-M8 is closed: every mesh, teleport, and self-improvement task is implemented
-and verified. Evidence: `docs/m8-evidence.md`.
+M8 is closed except for the tasks listed open below; every mesh, teleport, and
+self-improvement task with recorded evidence is implemented and verified.
+Evidence: `docs/m8-evidence.md`.
 
-| Task group | Status | Evidence |
-|---|---|---|
-| T-MESH-01 | done | `cargo test -p zero-mesh`: Ed25519 device id, single-use join tokens, owner approval (unapproved device denied), rotation/revocation. |
-| T-SI-01 | done | `cargo test -p zero-agent eval_suite`: versioned held-out suite, public view without checks, trusted-root load, offline runner, hash/version refusal. |
-| T-MESH-02 | done | `cargo test -p zero-mesh`: owner-signed versioned membership; device-signed eviction rejected; rollback/conflict rules; names signed. |
-| T-MESH-03 | done | `cargo test -p zero-mesh`: signed peer announces, membership/revocation/signature/nonce checks; unauthenticated peers ignored; presence sweep. |
-| T-SI-02 | done | `cargo test -p zero-agent self_improve`: execute/verify/capture/distil/evaluate/promote/reenter loop; accepted and regressed fixtures. |
-| T-MESH-09 | done | `cargo test -p zero-mesh`: online/reachable-only presence; sleeping host offline; metered/low-battery/charging relay policy. |
-| T-MESH-05 | done | `cargo test -p zero-mesh`: default-deny relay of opaque ciphertext through approved nodes; no decrypt path; chain/TTL/size checks. |
-| T-MESH-08 | done | `cargo test -p zero-mesh`: delegate quorum binds version/hash; minority cannot write; signed revocations propagate and drop the device. |
-| T-SI-03 | done | `cargo test -p zero-agent promotion`: immutable core refusal, exact-diff human gate, atomic apply/rollback with tamper preflight. |
-| T-MESH-06 | done | `cargo test -p zero-mesh`: one-action offer with QR/short code, single-use token join to pending, approval, simulated under-60s timing. |
-| T-MESH-04 | done | `cargo test -p zero-mesh`: 25-cell NAT matrix, direct/hole-punch/TCP fallback, rendezvous-required failure explanation. |
-| T-TEL-01 | done | `cargo test -p zero-mesh`: seven-component signed snapshot, hash/signature verification, same-device restore with no partial writes. |
-| T-TEL-02 | done | `cargo test -p zero-mesh`: content-addressed chunk dedupe, manifest, checkpoint/resume after interruption, verify/materialize. |
-| T-TEL-03 | done | `cargo test -p zero-mesh`: X25519+HKDF+ChaCha20-Poly1305 per chunk with hash/AAD binding; corrupted chunk fails verification; retention until verified. |
-| T-TEL-04 | done | `cargo test -p zero-mesh`: full preflight, conflicting restores staged not overwritten, components/modes/symlinks, adopt, rollback. |
-| T-TEL-05 | done | `cargo test -p zero-mesh`: lease generations, CAS handoff, stale-holder write refusal, snapshot-or-events resume. |
-| T-TEL-06 | done | `cargo test -p zero-mesh`: Windows↔POSIX path remap, snapshot re-sign, OS-specific kernel plan, tool preflight/no-git. |
-| T-TEL-07 | done | `cargo test -p zero-mesh`: vault ciphertext envelope with Argon2id+AES-GCM, exactly one unlock, approval binding, transfer opacity. |
-| T-TEL-08 | done | `cargo test -p zero-mesh trip`: interrupted resume, unreachable source refusal, forced takeover fencing, A→B→A return trip. |
-| T-MESH-07 | done | `cargo test -p zero-mesh`: datagram session-stream prototype byte-identical under loss/reorder/duplication; ADR 0002 chooses datagram streams. |
-| - | M8 is closed | Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green. |
+- [X] **T-MESH-01** — `cargo test -p zero-mesh`: Ed25519 device id, single-use join tokens, owner approval (unapproved device denied), rotation/revocation.
+- [X] **T-SI-01** — `cargo test -p zero-agent eval_suite`: versioned held-out suite, public view without checks, trusted-root load, offline runner, hash/version refusal.
+- [X] **T-MESH-02** — `cargo test -p zero-mesh`: owner-signed versioned membership; device-signed eviction rejected; rollback/conflict rules; names signed.
+- [X] **T-MESH-03** — `cargo test -p zero-mesh`: signed peer announces, membership/revocation/signature/nonce checks; unauthenticated peers ignored; presence sweep.
+- [X] **T-SI-02** — `cargo test -p zero-agent self_improve`: execute/verify/capture/distil/evaluate/promote/reenter loop; accepted and regressed fixtures.
+- [X] **T-MESH-09** — `cargo test -p zero-mesh`: online/reachable-only presence; sleeping host offline; metered/low-battery/charging relay policy.
+- [X] **T-MESH-05** — `cargo test -p zero-mesh`: default-deny relay of opaque ciphertext through approved nodes; no decrypt path; chain/TTL/size checks.
+- [X] **T-MESH-08** — `cargo test -p zero-mesh`: delegate quorum binds version/hash; minority cannot write; signed revocations propagate and drop the device.
+- [X] **T-SI-03** — `cargo test -p zero-agent promotion`: immutable core refusal, exact-diff human gate, atomic apply/rollback with tamper preflight.
+- [-] **T-MESH-06** — `cargo test -p zero-mesh`: one-action offer with QR/short code, single-use token join to pending, approval, simulated under-60s timing.
+- [X] **T-MESH-04** — `cargo test -p zero-mesh`: 25-cell NAT matrix, direct/hole-punch/TCP fallback, rendezvous-required failure explanation.
+- [X] **T-TEL-01** — `cargo test -p zero-mesh`: seven-component signed snapshot, hash/signature verification, same-device restore with no partial writes.
+- [X] **T-TEL-02** — `cargo test -p zero-mesh`: content-addressed chunk dedupe, manifest, checkpoint/resume after interruption, verify/materialize.
+- [X] **T-TEL-03** — `cargo test -p zero-mesh`: X25519+HKDF+ChaCha20-Poly1305 per chunk with hash/AAD binding; corrupted chunk fails verification; retention until verified.
+- [X] **T-TEL-04** — `cargo test -p zero-mesh`: full preflight, conflicting restores staged not overwritten, components/modes/symlinks, adopt, rollback.
+- [X] **T-TEL-05** — `cargo test -p zero-mesh`: lease generations, CAS handoff, stale-holder write refusal, snapshot-or-events resume.
+- [X] **T-TEL-06** — `cargo test -p zero-mesh`: Windows↔POSIX path remap, snapshot re-sign, OS-specific kernel plan, tool preflight/no-git.
+- [X] **T-TEL-07** — `cargo test -p zero-mesh`: vault ciphertext envelope with Argon2id+AES-GCM, exactly one unlock, approval binding, transfer opacity.
+- [X] **T-TEL-08** — `cargo test -p zero-mesh trip`: interrupted resume, unreachable source refusal, forced takeover fencing, A→B→A return trip.
+- [ ] **T-MESH-07** — `cargo test -p zero-mesh`: datagram session-stream prototype byte-identical under loss/reorder/duplication; ADR 0002 chooses datagram streams. Open: in-process prototype only, no UDP endpoint or peer (see Re-evaluation).
+- [ ] **T-SCH-07** — No test shares one credential's limit across two devices; no conservative offline share is recorded in `docs/m8-evidence.md`.
+- **Hosted CI** — Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green.
 ## M9 — Desktop, web, Android, multimodal
 
 - **T-DSK-01 Desktop shell.** System webview around the local UI, loopback only.
@@ -934,6 +974,7 @@ and verified. Evidence: `docs/m8-evidence.md`.
   **Refs:** AND-01, AND-02. **Done:** a stolen code cannot pair.
 - **T-AND-02 Session control.** List, transcript, prompt, steer, queue, cancel,
   diffs. **Refs:** AND-02, AND-03. **Done:** full flow over the mesh.
+  **Complete when:** The Kotlin client against a live `zero-meshd` lists sessions, sends a prompt, steers, queues, cancels, and fetches diffs, with the run log recorded in `docs/m9-evidence.md`.
 - **T-AND-03 Approvals and secrets.** Hash-bound approvals, lock-screen hiding,
   `FLAG_SECURE` prompt. **Refs:** AND-03, AND-04, AND-08. **Done:** replay of an old
   approval fails.
@@ -967,34 +1008,35 @@ M9 is closed: every desktop/web/Android and multimodal task is implemented and
 verified. Evidence: `docs/m8-evidence.md` (input slice) and
 `docs/multimodal.md`.
 
-| Task group | Status | Evidence |
-|---|---|---|
-| T-MM-01 | done | `cargo test -p zero-mm`: every input route fixture, typed blocks, `@` refs, per-modality accounting. |
-| T-MM-06 | done | `cargo test -p zero-mm`: consent prompt with licence/disk/memory/purpose; decline leaves the modality unavailable with explanation. |
-| T-WEBUI-01 | done | `cargo test -p zero-daemon-app`: loopback-only bind validation, one-time token, inline page/actions JSON, origin rules. |
-| T-DSK-02 | done | `cargo test -p zero-daemon-app`: one shared palette/mode/approval/secret model rendered per surface; scripted TUI-vs-JSON parity. |
-| T-DSK-01 | done | `cargo test -p zero-daemon-app`: system-only webview (bundled refused), loopback bind, shared action registry, token-free launch line. |
-| T-MM-02 | done | `cargo test -p zero-mm`: content-addressed originals with full re-read, deterministic downscale/tile/audio/video plans, injectable processor seams. |
-| T-MM-05 | done | `cargo test -p zero-mm`: labeled screenshots, chapters, assertions, shortcut flags; passing and failing flows both publish artifacts with failure ids. |
-| T-MM-04 | done | `cargo test -p zero-mm`: live-host risk matrix; manual asks every action incl. screenshots; plan denies; destructive always asks. |
-| T-MM-03 | done | `cargo test -p zero-mm`: sandbox spec with exact allowlist/no host mounts; escape attempts blocked and recorded; actions routed through policy. |
-| T-AND-01 | done | `cargo test -p zero-daemon-app android_pairing`: QR/short-code offer, single-use device-bound pairing, biometric gate; stolen code cannot pair. |
-| T-AND-02 | done | `cargo test -p zero-daemon-app android_session`: mesh seam and full list/open/transcript/prompt/steer/queue/diff/cancel flow with cursor/error handling. |
-| T-AND-03 | done | `cargo test -p zero-policy mobile_approval`: digest/nonce/device-bound approvals, replay rejection, locked view hiding, FLAG_SECURE. |
-| T-AND-04 | done | `cargo test -p zero-agent mobile_offline`: persisted offline queue, exactly-once flush after airplane mode, generation/cursor reconnect, redacted notifications. |
-| T-AND-05 | done | `cargo test -p zero-daemon-app share`: share intake/sheet, direct/relay reporting, no VPN change, scripted session delivery. |
-| - | M9 is closed | Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green. |
+- [X] **T-MM-01** — `cargo test -p zero-mm`: every input route fixture, typed blocks, `@` refs, per-modality accounting.
+- [X] **T-MM-06** — `cargo test -p zero-mm`: consent prompt with licence/disk/memory/purpose; decline leaves the modality unavailable with explanation.
+- [X] **T-WEBUI-01** — `cargo test -p zero-daemon-app`: loopback-only bind validation, one-time token, inline page/actions JSON, origin rules.
+- [X] **T-DSK-02** — `cargo test -p zero-daemon-app`: one shared palette/mode/approval/secret model rendered per surface; scripted TUI-vs-JSON parity.
+- [X] **T-DSK-01** — `cargo test -p zero-daemon-app`: system-only webview (bundled refused), loopback bind, shared action registry, token-free launch line.
+- [X] **T-MM-02** — `cargo test -p zero-mm`: content-addressed originals with full re-read, deterministic downscale/tile/audio/video plans, injectable processor seams.
+- [X] **T-MM-05** — `cargo test -p zero-mm`: labeled screenshots, chapters, assertions, shortcut flags; passing and failing flows both publish artifacts with failure ids.
+- [X] **T-MM-04** — `cargo test -p zero-mm`: live-host risk matrix; manual asks every action incl. screenshots; plan denies; destructive always asks.
+- [X] **T-MM-03** — `cargo test -p zero-mm`: sandbox spec with exact allowlist/no host mounts; escape attempts blocked and recorded; actions routed through policy.
+- [X] **T-AND-01** — `cargo test -p zero-daemon-app android_pairing`: QR/short-code offer, single-use device-bound pairing, biometric gate; stolen code cannot pair.
+- [-] **T-AND-02** — `cargo test -p zero-daemon-app android_session`: mesh seam and full list/open/transcript/prompt/steer/queue/diff/cancel flow with cursor/error handling.
+- [X] **T-AND-03** — `cargo test -p zero-policy mobile_approval`: digest/nonce/device-bound approvals, replay rejection, locked view hiding, FLAG_SECURE.
+- [X] **T-AND-04** — `cargo test -p zero-agent mobile_offline`: persisted offline queue, exactly-once flush after airplane mode, generation/cursor reconnect, redacted notifications.
+- [X] **T-AND-05** — `cargo test -p zero-daemon-app share`: share intake/sheet, direct/relay reporting, no VPN change, scripted session delivery.
+- **Hosted CI** — Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green.
 ## M10 — Release hardening
 
 - **T-INST-01 Packaging.** Per-platform artifacts, SBOM, signed manifest.
   **Refs:** INST-01, INST-11, INST-02. **Done:** manifest verifies with the
   embedded key.
+  **Complete when:** The release workflow builds artifacts whose manifest verifies with the real embedded public key, and a build with a placeholder key fails closed.
 - **T-INST-02 Windows installer.** Non-admin path, PATH update, lock, conflict
   detection, non-interactive mode. **Refs:** INST-02, INST-04..INST-06. **Done:** clean VM
   install in CI.
+  **Complete when:** A clean Windows VM installs non-admin, PATH resolves `zero`, `zero doctor` passes, and a second install is detected and handled, with the VM run recorded in `docs/m10-evidence.md`.
 - **T-INST-03 Unix installer.** POSIX and macOS paths, lock, traps, terminal
   restore, no-TTY mode. **Refs:** INST-03, INST-04, INST-05. **Done:** clean container and
   macOS VM installs.
+  **Complete when:** A clean Linux container and a macOS VM each install, run `zero doctor`, and uninstall cleanly, with both runs recorded in `docs/m10-evidence.md`.
 - **T-INST-04 Update and rollback.** Atomic signed update with rollback.
   **Refs:** INST-04, INST-08, INST-10. **Done:** a corrupted update rolls back cleanly.
 - **T-INST-05 Service units.** systemd, Windows service, launchd.
@@ -1021,9 +1063,11 @@ verified. Evidence: `docs/m8-evidence.md` (input slice) and
   **Refs:** TST-07. **Done:** budgets recorded and enforced.
 - **T-PAR-03 Parity audit.** Every Part 1, 2, and 8 item mapped with a state and a
   reason. **Refs:** PAR-03, PAR-01..PAR-04. **Done:** no "unassessed" rows.
+  **Complete when:** Every Part 1, 2, and 8 item has a state (implemented, accepted with owner and date, or out of scope with a reason) and `cargo run -p xtask -- check-parity` passes with zero `unassessed` rows.
 - **T-DOCS-01 Documentation set.** Install, configure, modes, secrets, mesh,
   teleport, review, troubleshooting. **Refs:** PAR-04, DEL-11, DEL-12, KRN-08, WEB-20. **Done:** a new user can
   install and run from the docs alone.
+  **Complete when:** A new user completes install, configure, and first run using only `docs/`, and every command block in `docs/` is executed by a doc test or the docs CI job.
 
 ---
 
@@ -1032,26 +1076,293 @@ verified. Evidence: `docs/m8-evidence.md` (input slice) and
 M10 is closed: every installer, observability, test, performance, documentation,
 and parity task is implemented and verified.
 
-| Task group | Status | Evidence |
-|---|---|---|
-| T-INST-01 | done | `cargo test -p zero-cli packaging`: signed manifest + SBOM, six-target naming, embedded-key verification, strict JSON. |
-| T-INST-04 | done | `cargo test -p zero-cli update`: signed/hash-verified update, atomic per-file swap, health check and mid-swap rollback byte-for-byte. |
-| T-INST-06 | done | `cargo test -p zero-cli bootstrap`: checksum-verified cache/offline bootstrap, tamper refusal, idempotent install, probe. |
-| T-INST-05 | done | `cargo test -p zero-cli service`: systemd/Windows/launchd unit rendering, validation, scripted start/stop/status lifecycle. |
-| T-INST-07 | done | `cargo test -p zero-cli uninstall`: scoped plan, confirmation TTL/fingerprint, service+PATH cleanup, trash data, no orphans. |
-| T-OBS-01 | done | `cargo test -p zero-store metrics`: closed metrics set, bucket percentiles, bounded labels, dashboard read, atomic snapshot. |
-| T-OBS-02 | done | `cargo test -p zero-store trace`: validated span tree, scripted turn covering provider/tool/frame, append-only JSONL and deterministic render. |
-| T-OBS-03 | done | `cargo test -p zero-fs retention`: age/quota sweep trashes expired data, keep_min, dry-run/idempotence, protected paths. |
-| T-TST-06 | done | `cargo test -p zero-doctor faults`: one fault per stable code (75/75), check-bound fixtures, inject/triage/playbook assertions. |
-| T-TST-07 | done | `cargo test -p zero-agent security_suite`: 7 prompt-injection fixtures with unchanged policy, 5-sink secret leakage redaction, external SSRF/zip-slip gate. |
-| T-TST-08 | done | `cargo test -p zero-mcp release_gate`: both MCP revisions plus protocol golden decode/projection round-trip; typed gate report. |
-| T-TST-05 | done | `cargo test -p zero-web impairment`: seeded loss/latency/partition scenarios through the resilience layer; NAT matrix recorded as external gate. |
-| T-PERF-01 | done | `cargo test -p xtask`: five budgets (startup/frame/attach/memory/session size) recorded and enforced by `bench --check`. |
-| T-DOCS-01 | done | `docs/install.md`, `configure.md`, `troubleshooting.md` + index; check-docs and link checks pass; stubs marked planned. |
-| T-INST-03 | done | `cargo test -p zero-cli unix_install`: POSIX installer validation; WSL end-to-end; CI ubuntu/macOS install job. |
-| T-PAR-03 | done | `xtask check-parity`: 133 Part 1/2/8 items assessed (31 implemented, 61 partial, 40 deferred, 1 out-of-scope, 0 unassessed). |
-| T-INST-02 | done | `cargo test -p zero-cli windows_install`: PowerShell installer validation; local end-to-end 39 assertions; new Windows CI job. |
-| - | M10 is closed | Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green. |
+- [-] **T-INST-01** — `cargo test -p zero-cli packaging`: signed manifest + SBOM, six-target naming, embedded-key verification, strict JSON.
+- [X] **T-INST-04** — `cargo test -p zero-cli update`: signed/hash-verified update, atomic per-file swap, health check and mid-swap rollback byte-for-byte.
+- [X] **T-INST-06** — `cargo test -p zero-cli bootstrap`: checksum-verified cache/offline bootstrap, tamper refusal, idempotent install, probe.
+- [X] **T-INST-05** — `cargo test -p zero-cli service`: systemd/Windows/launchd unit rendering, validation, scripted start/stop/status lifecycle.
+- [X] **T-INST-07** — `cargo test -p zero-cli uninstall`: scoped plan, confirmation TTL/fingerprint, service+PATH cleanup, trash data, no orphans.
+- [X] **T-OBS-01** — `cargo test -p zero-store metrics`: closed metrics set, bucket percentiles, bounded labels, dashboard read, atomic snapshot.
+- [X] **T-OBS-02** — `cargo test -p zero-store trace`: validated span tree, scripted turn covering provider/tool/frame, append-only JSONL and deterministic render.
+- [X] **T-OBS-03** — `cargo test -p zero-fs retention`: age/quota sweep trashes expired data, keep_min, dry-run/idempotence, protected paths.
+- [X] **T-TST-06** — `cargo test -p zero-doctor faults`: one fault per stable code (75/75), check-bound fixtures, inject/triage/playbook assertions.
+- [X] **T-TST-07** — `cargo test -p zero-agent security_suite`: 7 prompt-injection fixtures with unchanged policy, 5-sink secret leakage redaction, external SSRF/zip-slip gate.
+- [X] **T-TST-08** — `cargo test -p zero-mcp release_gate`: both MCP revisions plus protocol golden decode/projection round-trip; typed gate report.
+- [X] **T-TST-05** — `cargo test -p zero-web impairment`: seeded loss/latency/partition scenarios through the resilience layer; NAT matrix recorded as external gate.
+- [X] **T-PERF-01** — `cargo test -p xtask`: five budgets (startup/frame/attach/memory/session size) recorded and enforced by `bench --check`.
+- [-] **T-DOCS-01** — `docs/install.md`, `configure.md`, `troubleshooting.md` + index; check-docs and link checks pass; stubs marked planned.
+- [-] **T-INST-03** — `cargo test -p zero-cli unix_install`: POSIX installer validation; WSL end-to-end; CI ubuntu/macOS install job.
+- [-] **T-PAR-03** — `xtask check-parity`: 133 Part 1/2/8 items assessed (31 implemented, 61 partial, 40 deferred, 1 out-of-scope, 0 unassessed).
+- [-] **T-INST-02** — `cargo test -p zero-cli windows_install`: PowerShell installer validation; local end-to-end 39 assertions; new Windows CI job.
+- **Hosted CI** — Run [45722626227](https://github.com/Ruthvik-Anne/zero/actions/runs/45722626227) on `1801d291`: all 13 jobs green.
+## Re-evaluation (2026-11-26)
+
+The M0-M10 closure means every task met its written **Done** criterion. It does
+not mean the product goal ("fully usable, publishing grade") is met. These
+tasks are done against their criteria but are **partial for the product**:
+
+- [-] **T-SEC-05** — Only the TUI widget renders; desktop/web/Android consume a payload. (deps: T-PUB-10)
+- [-] **T-AND-02** — Session flow was tested with a scripted client, not a live mesh. (deps: T-PUB-03, T-PUB-12)
+- [-] **T-SR-05** — Sandbox gate/policy/seam only; no OS enforcement. (deps: T-PUB-07)
+- [-] **T-MESH-06** — Under-a-minute join used simulated clocks, not two devices. (deps: T-PUB-02, T-PUB-12)
+- [ ] **T-MESH-07** — In-process prototype; no UDP endpoint or peer. (deps: T-PUB-02)
+- [-] **T-INST-01** — Release verification used a placeholder public key. (deps: T-PUB-08)
+- [-] **T-INST-02** — Installer validates a synthetic file; no real archive/VM. (deps: T-PUB-08)
+- [-] **T-INST-03** — Installer CI installs a synthetic file; macOS is CI-only. (deps: T-PUB-08)
+- [ ] **T-CRT-06** — Machine-bound key file; DPAPI/TPM not implemented. (deps: T-PUB-06)
+- [ ] **T-SEC-11** — Device flow and gates exist; no live provider verification. (deps: T-PUB-04)
+- [-] **T-DOCS-01** — Docs mark stubs as planned; release docs do not exist yet. (deps: T-PUB-15)
+- [-] **T-PAR-03** — 61 partial, 40 deferred, 1 out-of-scope items. (deps: T-PUB-18)
+- [-] **T-MCP-02** — Client transports exist; no server accept loop. (deps: T-PUB-01)
+
+Product blockers after M10: no runnable daemon API, no mesh endpoint, no Android
+app, no wired provider login, no real agent turn from a client, no signed
+release, no store assets, and OS enforcement/DPAPI-TPM are unfinished. M11
+below is the plan to close them.
+
+## M11 - Usable app and publishing readiness
+
+- **T-PUB-01 Daemon runtime and CLI.** Daemon process with an authenticated
+  session API; `zero serve`, `zero status`, and `zero stop`. **Refs:** PUB-01,
+  ACT-10, SES-12. **Done:** a client lists sessions and sends a prompt through
+  the daemon; state survives restart.
+  **Complete when:** `zero serve` starts a real daemon process, `zero status` and `zero stop` control it, a client lists sessions and sends a prompt over the authenticated API, and the session survives a restart — recorded in `docs/m11-evidence.md`.
+- **T-PUB-02 Mesh endpoint and pairing.** Real UDP mesh endpoint with handshake,
+  join token, membership approval, reconnect, and session RPC; a QR carries
+  host:port, peer id, and token. **Refs:** PUB-02, MESH-01..MESH-07, MESH-10.
+  **Done:** two peers connect over loopback/LAN; an unapproved device is denied.
+  **Complete when:** Two peers connect over loopback and LAN, an unapproved device is denied, and the Kotlin client completes pairing against the Rust endpoint in a cross-language test.
+- **T-PUB-03 Android application.** Full Gradle app: pairing, sessions,
+  transcript, composer, approvals, secrets (FLAG_SECURE), share, settings,
+  foreground service, UnifiedPush, encrypted storage, and the mesh client.
+  **Refs:** PUB-02, PUB-07, AND-01..AND-11. **Done:** `assembleDebug` and unit
+  tests pass; the APK connects to the mesh peer.
+  **Complete when:** The debug APK installs on a device or emulator, connects to `zero-meshd`, and `bundleRelease` is verified, with unit tests green and the run recorded in `docs/m11-evidence.md`.
+- **T-PUB-04 OpenCode Console login and free models.** Wire device login, token
+  refresh, account label, and the documented free models with limits/data terms.
+  **Refs:** PUB-04, PRV-06, PRV-09, PRV-10, CRT-05, MDL-01. **Done:** a free
+  model is selectable and a turn uses it; an undocumented flow is disabled.
+  **Complete when:** A real device-flow login against the live Console succeeds, refresh and logout work, a free-model turn is recorded, and an undocumented flow is refused.
+- **T-PUB-05 Real agent turn over mesh.** Provider runtime, streaming, tools,
+  approvals, usage/cost record, and durable transcript visible to attached
+  clients. **Refs:** PUB-03, PRV-03, PRV-04, POL-08, SES-03. **Done:** a prompt
+  from the Android client produces a streamed turn with an approval and cost.
+  **Complete when:** A prompt from the Android client produces a streamed turn with an approval and a cost record, and the transcript survives reconnect — recorded in `docs/m11-evidence.md`.
+- **T-PUB-06 Platform key protection.** DPAPI on Windows, TPM/systemd-creds on
+  Linux, Keychain on macOS; encrypted-file fallback stays. **Refs:** PUB-10,
+  CRT-06, CRT-09, TRU-07. **Done:** unattended unlock uses the OS mechanism where
+  available and is tested per platform.
+  **Complete when:** DPAPI, TPM/systemd-creds, and Keychain each unlock unattended on their platform in CI or a VM, and a foreign blob is refused on each.
+- **T-PUB-07 OS sandbox enforcement.** Job objects on Windows, bwrap/seccomp on
+  Linux, sandbox-exec on macOS for review and computer-use execution.
+  **Refs:** PUB-10, SR-09, TRU-07, MM-03. **Done:** an escape attempt is blocked
+  by the OS, not only by policy.
+  **Complete when:** A fixture that escapes the policy layer is blocked by the OS — a job object on Windows and bwrap/seccomp on Linux — and the block is recorded, with a test on both platforms.
+- **T-PUB-08 Signed release artifacts.** Real release key, signed APK/AAB and
+  CLI archives, SBOM, provenance, and fail-closed update verification.
+  **Refs:** PUB-05, PUB-11, INST-01, INST-04, INST-11. **Done:** artifacts verify
+  with the configured public key; a placeholder/missing key refuses.
+  **Complete when:** The real release key is minted, APK/AAB and CLI archives verify against the configured public key, and a missing or placeholder key refuses.
+- **T-PUB-09 Android release configuration.** R8/ProGuard, signing from env,
+  version code/name, baseline profile, network-security config, lint clean.
+  **Refs:** PUB-05, PUB-07, INST-04. **Done:** `bundleRelease` produces a signed
+  AAB with a verified signature.
+  **Complete when:** `bundleRelease` produces an AAB whose signature verifies with `apksigner` or `jarsigner`, and R8 and lint are clean.
+- **T-PUB-10 UX, accessibility, localization.** Every required screen and state;
+  accessibility pass; dark/light; externalized strings. **Refs:** PUB-07,
+  ACT-03, TUI-14, SEC-03. **Done:** no missing/empty/error state; a11y scan and
+  string extraction are clean.
+  **Complete when:** Every required screen has loading, empty, and error states, an accessibility scan is clean, and all strings are externalized — checked by the UI test suite.
+- **T-PUB-11 Store readiness.** Listing assets, privacy policy, terms, data
+  safety, support contact, versioning. **Refs:** PUB-06, PAR-04. **Done:** all
+  required store fields and assets are present and internally consistent.
+  **Complete when:** Every field in `store/release-checklist.md` is filled and internally consistent, and the tag-triggered `release.yml` fails on a blank or placeholder field.
+- **T-PUB-12 E2E test harness.** Rust mesh peer and Kotlin client over real
+  loopback UDP in CI, including pairing, approval, prompt, share, and reconnect.
+  **Refs:** PUB-09, TST-02, TST-07, TST-08. **Done:** the E2E suite runs green in
+  CI on Linux and Windows.
+  **Complete when:** `.github/workflows/e2e.yml` runs the Rust peer and the Kotlin client over real loopback UDP on Linux and Windows, green, with a recorded test count.
+- **T-PUB-13 Android CI and release job.** Build, unit tests, lint, and signed
+  artifact on tags. **Refs:** PUB-11, TST-01, TST-04. **Done:** CI produces and
+  verifies the artifact.
+  **Complete when:** `.github/workflows/android.yml` runs `:app:testDebugUnitTest`, `lint`, and `assembleDebug` green on every push, and a tag push runs the `release.yml` job that uploads a signed AAB.
+- **T-PUB-14 Privacy, telemetry, diagnostics.** Telemetry off by default, data
+  flow disclosure, opt-in crash reports and diagnostics. **Refs:** PUB-08,
+  OBS-03, TRU-08. **Done:** default build sends nothing; opt-in is explicit and
+  documented.
+  **Complete when:** A default build is shown to send no telemetry by code audit and a network capture, and opt-in is explicit and documented.
+- **T-PUB-15 Release documentation and onboarding.** Install, connect, pair, run,
+  update, troubleshooting, and screenshots for the released app. **Refs:**
+  PUB-12, PAR-04. **Done:** a new user completes install→pair→turn from the docs.
+  **Complete when:** A new user completes install, pair, and turn from `docs/` on a real device, with the session recorded.
+- **T-PUB-16 Security review and threat model.** Mesh pairing, Android storage,
+  approvals, secrets, and sandbox threat model with findings closed.
+  **Refs:** PUB-10, TRU-01..TRU-08, SR-01..SR-04. **Done:** review report with no
+  open high-severity finding.
+  **Complete when:** `docs/security-review.md` has no open high-severity finding and every medium has an owner and date or a fix, and the mesh plaintext finding is closed.
+- **T-PUB-17 Performance budgets for app and daemon.** Startup, prompt latency,
+  memory, APK size, and session size with enforced baselines. **Refs:** PUB-07,
+  TST-07. **Done:** budgets recorded and enforced in CI.
+  **Complete when:** APK size, startup, prompt latency, memory, and session size are recorded as baselines and a regression fails the benchmark gate.
+- **T-PUB-18 Parity gap closure.** Implement or explicitly accept every
+  partial/deferred/out-of-scope Part 1/2/8 item with an owner and date.
+  **Refs:** PUB-12, PAR-03. **Done:** no unowned partial remains.
+  **Complete when:** No unowned partial, deferred, or out-of-scope item remains, and `cargo run -p xtask -- check-parity` passes with every row owned and dated.
+- **T-PUB-19 Mode-gated free models.** Add an opencode serve provider that
+  accepts only the zero-cost OpenCode rows, checks zero_types::ModeGate before
+  every request, and is proved end to end by zero doctor --opencode-serve.
+  **Refs:** PUB-04, PUB-13, HAL-05, HAL-12. **Done:** a paid model is refused
+  before any request and a free-model turn only runs under an active, trusted,
+  project-bound mode.
+- **T-PUB-20 Restore the `zero-cli` build.** `render_daemon_start_command` in
+  `crates/zero-cli/src/service.rs` ends with `Ok(...);`, so the function returns
+  `()` and the whole `zero-cli` library target fails to compile. Remove the
+  semicolon, add a unit test for the rendered command, and re-run clippy.
+  **Refs:** PUB-01, PUB-09, INST-04. **Done:** `cargo check -p zero-cli --lib`,
+  `cargo clippy -p zero-cli --all-targets -- -D warnings`, and the full
+  `zero-cli` suite are green.
+- **T-PUB-21 Close the `zero-secrets` mutation survivors.** Mutation run 3
+  (222 mutants on `machine_key`, `credentials`, and `vault`) ended with 26
+  missed and 3 timeouts, so the gate fails. Survivors cluster in the redacting
+  `Debug` impls, the ciphertext-length boundary, `RefreshLock` error/drop paths,
+  owner-only/`restrict` writes, the DPAPI flag OR, and vault scope
+  rank/binding/rotation/placeholder parsing. Strengthen the tests; record only
+  genuinely equivalent mutants with a reason.
+  **Refs:** PUB-10, SEC-04, SEC-17, CRT-06, CRT-09, CRT-11. **Done:** a re-run
+  reports 0 missed and 0 timeout, or every remaining survivor is listed in the
+  equivalent-mutant table.
+  **Complete when:** A re-run of `cargo mutants -p zero-secrets` reports zero missed and zero timeout, or every survivor is listed in the equivalent-mutant table with a reason.
+- **T-PUB-22 Fix the short-ciphertext boundary test.** The new `zero-secrets`
+  test expects `Corrupt` for an 11-byte `data_b64`, but `decrypt_contents`
+  prepends a 12-byte nonce, so the AEAD path returns `TamperDetected`; the wrong
+  expectation also leaves the `replace < with ==` and `<=` mutants alive at
+  `credentials.rs:255`. Test the private `decrypt` directly: 11 bytes must be
+  `Corrupt`, exactly 12 bytes must be `TamperDetected`, and 13+ bytes must be
+  `TamperDetected`.
+  **Refs:** SEC-04, TST-02. **Done:** all three boundary cases pass and both
+  comparison mutants are killed.
+  **Complete when:** An 11-byte `data_b64` returns `Corrupt`, exactly 12 bytes and 13+ bytes return `TamperDetected`, and both comparison mutants at `credentials.rs:255` are killed.
+- **T-PUB-23 Daemon runtime and real turn over mesh.** Complete T-PUB-01 and
+  T-PUB-05: `zero serve` process, authenticated session API, provider streaming,
+  approvals, usage/cost record, durable transcript, reconnect, and
+  `zero status`/`zero stop`. The earlier attempt stopped on the compile break in
+  T-PUB-20 and was then cut off by the 5-hour model quota.
+  **Refs:** PUB-01, PUB-03, SES-12, POL-08, AND-06. **Done:** an Android prompt
+  produces a streamed turn with an approval and a cost record, and the transcript
+  survives a daemon restart.
+  **Complete when:** An Android prompt produces a streamed turn with an approval and a cost record, and the transcript survives a daemon restart — recorded in `docs/m11-evidence.md`.
+- **T-PUB-24 Cross-language E2E harness.** Kotlin `MeshClient` to `zero-meshd`
+  over real loopback UDP: pairing, approval, prompt, share, reconnect, shared
+  golden vectors, and CI on Linux and Windows. The previous attempt was cut off
+  by quota before the suite ran.
+  **Refs:** PUB-09, TST-02, MESH-03, AND-02. **Done:**
+  `.github/workflows/e2e.yml` is green on Linux and Windows with a recorded test
+  count.
+  **Complete when:** `.github/workflows/e2e.yml` is green on Linux and Windows with a recorded test count covering pairing, approval, prompt, share, reconnect, and shared golden vectors.
+- **T-PUB-25 Signed release pipeline.** Android `bundleRelease` with R8 and
+  env-driven signing, `jarsigner` verification, CLI signed archives, a
+  fail-closed missing/placeholder-key proof, and a tag-triggered release
+  workflow. The previous attempt was cut off mid-`bundleRelease`.
+  **Refs:** PUB-05, PUB-11, INST-01, INST-04. **Done:** a signed AAB/APK and CLI
+  archive verify with the configured public key, and a missing key refuses.
+  **Complete when:** A tag-triggered `release.yml` run uploads a signed AAB/APK and CLI archive, `apksigner verify` and `jarsigner -verify` pass on them, and the same workflow fails when the key secret is absent.
+- **T-PUB-26 Device or emulator smoke test.** Install the debug APK on a
+  physical device or emulator, pair over the mesh, send a prompt, approve,
+  background/foreground, rotate, and reconnect.
+  **Refs:** PUB-07, AND-02, AND-03, AND-06. **Done:** a recorded session log and
+  screenshots from a real device or emulator.
+  **Complete when:** The debug APK is installed on a device or emulator, pairs, sends a prompt, approves, backgrounds and foregrounds, rotates, reconnects, and the session log and screenshots are recorded.
+- **T-PUB-27 Mesh confidentiality (F1).** The UDP endpoint currently sends
+  prompt and transcript payloads in plaintext. Add per-peer encryption keyed by
+  the pairing identity (Noise/X25519 plus ChaCha20-Poly1305, or DTLS), bind it to
+  the peer id, reject replayed or tampered frames, and migrate the handshake.
+  **Refs:** PUB-10, MESH-05, MESH-08, TRU-01. **Done:** a packet capture shows no
+  plaintext prompt or transcript, and tamper/replay tests fail closed.
+  **Complete when:** A packet capture of a prompt and transcript shows no plaintext, and tampered or replayed frames fail closed.
+- **T-PUB-28 Remaining key backends and OS sandbox (F3).** TPM/systemd-creds on
+  Linux, Keychain on macOS, and OS-enforced execution (Windows Job Objects,
+  Linux bwrap/seccomp, macOS sandbox-exec) with per-platform tests.
+  **Refs:** PUB-10, CRT-09, SR-09, TRU-07. **Done:** unattended unlock uses the
+  OS mechanism where available and an escape attempt is blocked by the OS.
+  **Complete when:** Unattended unlock uses TPM/systemd-creds and Keychain on their platforms, and an escape is blocked by the OS on Windows and Linux.
+- **T-PUB-29 Free-model Console opt-in proof.** The provider is correct but every
+  live turn fails closed with `zero.prv.bad_request` until the OpenCode
+  organisation enables "Allow free endpoints that train on request data". Add the
+  exact Console path to `docs/opencode-serve.md` and the doctor refusal text,
+  then record one successful live turn after opt-in.
+  **Refs:** PUB-04, PUB-13, PRV-09. **Done:** a real free-model turn succeeds
+  after opt-in and the pre-opt-in refusal names the toggle.
+  **Complete when:** One real free-model turn succeeds after the Console toggle, and the pre-opt-in refusal names the toggle and its path.
+- **T-PUB-30 Release-owner inputs.** Supply the offline CLI signing key and Play
+  upload keystore, store URLs, support email, listing graphics, and the
+  physical-device sign-off.
+  **Refs:** PUB-05, PUB-06, PUB-11. **Done:** every field in
+  `store/release-checklist.md` is filled and the signed artifacts verify.
+  **Complete when:** The offline CLI signing key, Play upload keystore, store URLs, support email, listing graphics, and device sign-off are supplied and referenced from `store/release-checklist.md` with no placeholder, and a tag-triggered `release.yml` run verifies the signed artifacts.
+
+## M11 progress and defects (2026-11-26)
+
+Status of the M11 work currently in the tree. Only tasks marked `[X]` meet
+their written Done criterion; `[ ]` with `**blocked**` means an external input or a
+prerequisite is missing, and `[-]` means part of the criterion is met.
+
+- [-] **T-PUB-01** — Daemon lifecycle contract is in `service.rs` (heartbeat, stop file, start args; 4 tests) and `zero serve`/`status`/`stop` shells exist in `main.rs`; the `zero-daemon` process itself and session RPC over the mesh are still open (T-PUB-23).
+- [-] **T-PUB-02** — `zero-meshd` UDP endpoint, handshake approval, RPC, 264 `zero-mesh` tests, and a loopback self-test; Kotlin pairing is not reconciled and no cross-language run exists.
+- [-] **T-PUB-03** — `:core:test` 55, `:app:testDebugUnitTest` 19, `assembleDebug` APK 30,993,625 bytes (`ai.zero.app.debug` 0.1.0-debug); not run on a device or emulator and `bundleRelease` is unverified.
+- [-] **T-PUB-04** — `zero login opencode` device flow, status/refresh/logout: 5 loopback-stub tests and a full `zero-cli` suite run that was green before the daemon edit; the live Console endpoint was not exercised.
+- [ ] **T-PUB-05** — **blocked** - Depends on T-PUB-01 and T-PUB-20; no streamed turn over the mesh yet.
+- [-] **T-PUB-06** — DPAPI machine key on Windows with a fail-closed foreign-blob check, owner-only file elsewhere: 9 `machine_key` tests; TPM/systemd-creds/Keychain are open.
+- [ ] **T-PUB-07** — No OS sandbox enforcement; see T-PUB-28.
+- [ ] **T-PUB-08** — **blocked** - Production CLI signing key and Play upload keystore are not minted; `verify_embedded` fails closed.
+- [ ] **T-PUB-09** — **blocked** - `assembleDebug` passes; `bundleRelease` was cut off during R8/signing and no signature was verified.
+- [ ] **T-PUB-10** — No accessibility or localization pass is recorded.
+- [-] **T-PUB-11** — `store/listing.md`, `privacy-policy.md`, `terms.md`, `data-safety.md`, and `release-checklist.md` exist; URLs, graphics, support identity, and the device smoke test are release-owner inputs.
+- [ ] **T-PUB-12** — **blocked** - The harness was not delivered; the run stopped on quota before the suite ran.
+- [-] **T-PUB-13** — `android.yml` builds and tests debug; no verified release job.
+- [ ] **T-PUB-14** — The telemetry-off default has not been audited in the Android build.
+- [-] **T-PUB-15** — Docs exist; install to pair to turn has not been completed on a real device.
+- [-] **T-PUB-16** — `docs/security-review.md` F1-F6: two medium findings open (mesh plaintext, Linux/macOS key backends), production keys are external; no open auth-bypass or RCE finding.
+- [-] **T-PUB-17** — Rust budgets are enforced by `bench --check`; Android APK, startup, and prompt budgets are not recorded.
+- [ ] **T-PUB-18** — 61 partial and 40 deferred parity items remain (T-PAR-03).
+- [X] **T-PUB-19** — `zero-types::ModeGate`, `zero_halcyon::HalcyonGate` (8 tests), `zero_model::OpencodeServeProvider` (11 tests, including typed `finish=error`), `zero doctor --opencode-serve` (6 CLI tests plus 2 ignored live tests against a real `opencode serve` 2.4.1); `docs/opencode-serve.md`.
+- [X] **T-PUB-20** — `cargo check -p zero-cli --lib` compiles; `cargo clippy -p zero-cli -p zero-secrets --all-targets -- -D warnings` is green; `cargo test -p zero-cli` passes 98 lib + 9 + 2 + 5 + 6 integration tests.
+- [ ] **T-PUB-21** — Mutation run 3: 222 mutants, 180 caught, 26 missed, 13 unviable, 3 timeout.
+- [-] **T-PUB-22** — The boundary cases (11/12/13 bytes, nonce+data combinations) now pass in `cargo test -p zero-secrets` (51 tests); the `<`/`<=` mutant kills are confirmed by the T-PUB-21 re-run.
+- [ ] **T-PUB-23** — **blocked** - Previous attempt was cut off by the 5-hour model quota; no daemon turn evidence.
+- [ ] **T-PUB-24** — **blocked** - Previous attempt was cut off by quota; no E2E result.
+- [ ] **T-PUB-25** — **blocked** - Previous attempt was cut off mid-`bundleRelease`; no signature evidence.
+- [ ] **T-PUB-26** — No device or emulator run.
+- [ ] **T-PUB-27** — F1 is open in `docs/security-review.md`.
+- [ ] **T-PUB-28** — F3 is open and OS sandbox enforcement is unimplemented.
+- [ ] **T-PUB-29** — **blocked** - Live turn is refused with `zero.prv.bad_request` until the Console privacy toggle is enabled.
+- [ ] **T-PUB-30** — Production keys and store inputs are not supplied.
+- **Mutation gate** — Run 3 on `machine_key`, `credentials`, and `vault` fails the zero-missed policy.
+
+### Known defects
+
+- [X] **B-01** (fixed) — `zero-cli` did not compile: `render_daemon_start_command` ended with `Ok(...);`, so the function returned `()`. Evidence: fixed by removing the semicolon; `cargo test -p zero-cli` and clippy `-D warnings` are green (98 + 22 tests). Fix: T-PUB-20.
+- [X] **B-02** (fixed) — The new `zero-secrets` test asserted `Corrupt` for an 11-byte ciphertext, but the 12-byte nonce is prepended first, so the AEAD path returns `TamperDetected`; the wrong expectation left the `<`/`<=` mutants alive. Evidence: the test now covers the empty-nonce cases that hit the boundary directly; `cargo test -p zero-secrets` is 51 passed, 0 failed. Fix: T-PUB-22.
+- [ ] **B-03** (medium) — Mutation run 3 fails the gate with 26 missed and 3 timeout survivors across redaction, lock, permission, DPAPI, and vault code. Evidence: `mutants.out/zero-secrets/mutants.out/missed.txt` and `timeout.txt`; footer `222 mutants tested: 26 missed, 180 caught, 13 unviable, 3 timeouts`. Fix: T-PUB-21.
+- [ ] **B-04** (blocker) — The daemon runtime, cross-language E2E, and release-signing attempts were terminated by the OpenCode Go 5-hour limit; no result was produced. Evidence: subagent sessions ended with "5 hour usage limit reached"; `bundleRelease` and `:core:test` were left running. Fix: T-PUB-23, T-PUB-24, T-PUB-25.
+- [ ] **B-05** (high) — Mesh payloads are plaintext UDP (F1): prompts and transcripts are readable on the LAN. Evidence: `docs/security-review.md` F1. Fix: T-PUB-27.
+- [ ] **B-06** (medium) — Linux TPM/systemd-creds and macOS Keychain backends are missing (F3); only DPAPI and the encrypted-file fallback exist. Evidence: `docs/security-review.md` F3; `crates/zero-secrets/src/machine_key.rs`. Fix: T-PUB-28.
+- [ ] **B-07** (medium) — No OS-enforced sandbox; only the policy and seam exist. Evidence: `docs/security-review.md`; T-PUB-07 re-evaluation. Fix: T-PUB-28.
+- [ ] **B-08** (medium) — Free-model turns fail closed until the organisation enables the Console privacy toggle; the refusal is typed but the toggle path is not in the docs or doctor text. Evidence: live `opencode serve` 2.4.1 returned `zero.prv.bad_request: ... Free models may train on request data`. Fix: T-PUB-29.
+- [X] **B-09** (low, fixed) — The store-readiness row in this file contained literal tab/newline escapes from a scripted edit, corrupting the `terms.md` and `release-checklist.md` names. Evidence: the row rendered as a tab before `erms.md` and a line break before `elease-checklist.md`. Fix: corrected in this update.
+- [ ] **B-10** (info) — The Android APK is debug-only and was never installed; the release bundle and signature are unverified. Evidence: `assembleDebug` only; `bundleRelease` was cut off. Fix: T-PUB-25, T-PUB-26.
+
+### External blockers
+
+- The production CLI signing key and Play upload keystore must be minted offline
+  by the release owner.
+- Store URLs, the support email, listing graphics, and the physical-device
+  sign-off are release-owner inputs.
+- Free-model live turns need the OpenCode Console privacy opt-in described in
+  B-08.
+- TPM, Keychain, and OS-sandbox verification need Linux and macOS hosts (local
+  or CI runners).
+- The roughly 1,200 old-project deletions in the worktree are not part of this
+  branch and must not be committed.
+
 ## Coverage checks
 
 - Every requirement ID in `features.md` Part 10 appears in at least one task's
