@@ -57,7 +57,15 @@ impl MachineKey {
             Ok(bytes) => {
                 let (key, legacy_raw) = decode(&path, &bytes)?;
                 if cfg!(windows) && legacy_raw {
+                    // A legacy raw key is re-protected in place (DPAPI
+                    // machine scope) so the plaintext never survives a load.
                     write_protected(&path, &key)?;
+                }
+                if cfg!(unix) && legacy_raw {
+                    // B-23: the migration must keep the key owner-only on
+                    // unix too — a world-readable legacy key (0644) is
+                    // restricted to 0600 here, mirroring the Windows rewrite.
+                    restrict(&path)?;
                 }
                 Ok(Self { key, path })
             }
