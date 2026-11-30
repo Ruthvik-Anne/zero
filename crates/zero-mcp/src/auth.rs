@@ -2092,7 +2092,8 @@ mod tests {
         validate_token(&token, &binding, now).expect("baseline");
 
         // Every binding field is load-bearing: change one and the token is refused.
-        let mutations: Vec<(&str, Box<dyn Fn(&mut TokenBinding)>)> = vec![
+        type BindingMutation = Box<dyn Fn(&mut TokenBinding)>;
+        let mutations: Vec<(&str, BindingMutation)> = vec![
             (
                 "issuer",
                 Box::new(|b: &mut TokenBinding| b.issuer = url("https://evil.example")),

@@ -96,6 +96,22 @@ command a reviewer can re-run; `[-]` entries name what is still open.
 - The 61 partial rows are each named by exactly one M12 task (`T-P12-01`..`13`)
   or an already-open M4/M10/M11 task in `tasks.md`.
 
+## T-PUB-09/25 — Android release pipeline (local evidence)
+
+- Fail-closed (2026-11-30): `.\gradlew.bat :app:bundleRelease` with **no**
+  `ZERO_ANDROID_*` env vars fails with the `GradleException` that names the
+  four required variables (`ZERO_ANDROID_KEYSTORE`,
+  `ZERO_ANDROID_KEYSTORE_PASSWORD`, `ZERO_ANDROID_KEY_ALIAS`,
+  `ZERO_ANDROID_KEY_PASSWORD`) — a release build can never silently fall
+  back to the debug key.
+- Signed proof with a locally minted **test** keystore (production key stays
+  the release owner's offline input, T-PUB-30): `bundleRelease`
+  BUILD SUCCESSFUL; `android/app/build/outputs/bundle/release/app-release.aab`
+  is 6,941,515 bytes; `jarsigner -verify` reports **"jar verified."**; R8 ran
+  and the mapping file lands in `app/build/outputs/mapping/release/`.
+- The same fail-closed gate is enforced in `android.yml`'s release job by
+  construction (no debug-key fallback exists in the build script).
+
 ## T-PUB-28 — Windows OS-enforced sandbox (partial: Windows done)
 
 - `cargo test -p zero-review sandbox`: 19 green including the five
