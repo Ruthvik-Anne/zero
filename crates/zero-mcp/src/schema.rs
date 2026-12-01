@@ -1,10 +1,11 @@
-//! Bounded JSON Schema inspection and stable schema hashing (MCP-05, MCP-14).
+//! Bounded JSON Schema inspection, stable schema hashing, and full 2020-12
+//! instance validation (MCP-05, MCP-14, T-MCP-13).
 //!
 //! Server tool schemas are untrusted input. Before a catalogue is accepted, each
 //! `inputSchema` (and `outputSchema`, when present) must be a JSON object within
-//! the bounds below. Full JSON Schema 2020-12 validation with `$ref` resolution
-//! and composition-keyword semantics belongs to a later task; this module only
-//! enforces that the structure is bounded and hashable.
+//! the bounds below; then [`validate_instance`] validates actual tool input and
+//! output against the schema with the maintained `jsonschema` implementation —
+//! `$ref`, `allOf`/`anyOf`/`oneOf`, and the rest of the 2020-12 specification.
 //!
 //! The bounds are documented in `docs/mcp.md`. They are Zero's own limits, not
 //! values from the MCP specification, and are deliberately conservative.
@@ -74,6 +75,45 @@ pub fn validate_schema_with(schema: &Value, limits: SchemaLimits) -> Result<()> 
         return Err(limit_error("node count", nodes, limits.max_nodes, "nodes"));
     }
     Ok(())
+}
+
+/// Full JSON Schema 2020-12 validation of one instance against one schema
+/// (T-MCP-13, failure-modes audit P0-5). The schema must have passed
+/// [`validate_schema_with`]; this validates an *instance* — a tool's input or
+/// output — against it, honouring `$ref`, `allOf`/`anyOf`/`oneOf`, and the
+/// rest of the 2020-12 specification. An unbounded or structurally hostile
+/// schema is refused before the validator is built, so the maintained
+/// implementation never gets work outside Zero's own limits.
+///
+/// Returns the first violation as a typed `InvalidInput` with the instance
+/// path, so the caller (and the operator) sees exactly what failed.
+pub fn validate_instance(instance: &Value, schema: &Value) -> Result<()> {
+    // Fail closed: a schema outside the bounds is not a schema we validate
+    // against, whatever its contents claim.
+    validate_schema(schema)?;
+
+    let compiled = jsonschema::validator_for(schema).map_err(|error| {
+        ZeroError::new(
+            ErrorCode::InvalidInput,
+            format!("the tool schema is not a valid JSON Schema: {error}"),
+        )
+    })?;
+    let errors: Vec<String> = compiled
+        .iter_errors(instance)
+        .map(|error| format!("{}: {}", error.instance_path, error))
+        .take(10)
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ZeroError::new(
+            ErrorCode::InvalidInput,
+            format!(
+                "the instance does not validate against the tool schema: {}",
+                errors.join("; ")
+            ),
+        ))
+    }
 }
 
 fn limit_error(what: &str, value: usize, limit: usize, unit: &str) -> ZeroError {
@@ -176,6 +216,134 @@ mod tests {
 
         let changed = json!({"type": "object", "properties": {"b": {"type": "integer"}, "a": {"type": "number"}}});
         assert_ne!(schema_hash(&a), schema_hash(&changed));
+    }
+
+    // ------------------------------------------------------------------
+    // T-MCP-13: full 2020-12 instance validation ($ref, composition).
+    // ------------------------------------------------------------------
+
+    fn address_schema() -> Value {
+        json!({
+            "$defs": {
+                "street": {
+                    "type": "string",
+                    "minLength": 2
+                },
+                "city": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"$ref": "#/$defs/street"},
+                        "zip": {"type": "string", "pattern": "^[0-9]{5}$"}
+                    },
+                    "required": ["name", "zip"]
+                }
+            },
+            "allOf": [
+                {"$ref": "#/$defs/city"}
+            ],
+            "anyOf": [
+                {"properties": {"country": {"const": "US"}}},
+                {"properties": {"country": {"const": "IN"}}}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_valid_instance_with_ref_allof_and_anyof_is_accepted() {
+        let schema = address_schema();
+        let instance = json!({
+            "name": "Main Street",
+            "zip": "50001",
+            "country": "US"
+        });
+        assert!(
+            validate_instance(&instance, &schema).is_ok(),
+            "the valid instance must pass $ref, allOf, and anyOf"
+        );
+    }
+
+    #[test]
+    fn an_instance_violating_the_ref_target_is_refused() {
+        let schema = address_schema();
+        // `name` is `$ref`'d to a minLength-2 string; a single character
+        // violates it, proving the reference actually resolved.
+        let instance = json!({
+            "name": "M",
+            "zip": "50001",
+            "country": "US"
+        });
+        let error = validate_instance(&instance, &schema).expect_err("the ref target is violated");
+        assert_eq!(error.code(), ErrorCode::InvalidInput);
+        assert!(error.message().contains("name"), "{error}");
+    }
+
+    #[test]
+    fn an_instance_violating_allof_is_refused() {
+        let schema = address_schema();
+        // `allOf` requires the city's required fields; the zip is missing.
+        let instance = json!({
+            "name": "Main Street",
+            "country": "US"
+        });
+        let error = validate_instance(&instance, &schema).expect_err("allOf is violated");
+        assert!(
+            error.message().contains("zip") || error.message().contains("required"),
+            "the required-field failure names the missing key: {error}"
+        );
+    }
+
+    #[test]
+    fn an_instance_failing_every_anyof_branch_is_refused() {
+        let schema = address_schema();
+        let instance = json!({
+            "name": "Main Street",
+            "zip": "50001",
+            "country": "BR"
+        });
+        let error = validate_instance(&instance, &schema).expect_err("every anyOf branch failed");
+        assert!(
+            error.message().contains("anyOf"),
+            "the refusal names the composition keyword: {error}"
+        );
+    }
+
+    #[test]
+    fn oneof_requires_exactly_one_branch() {
+        let schema = json!({
+            "oneOf": [
+                {"type": "string"},
+                {"type": "integer"}
+            ]
+        });
+        assert!(validate_instance(&json!("text"), &schema).is_ok());
+        assert!(validate_instance(&json!(42), &schema).is_ok());
+        // True is neither; 3.5 is neither (oneOf, not anyOf).
+        assert!(validate_instance(&json!(true), &schema).is_err());
+        assert!(validate_instance(&json!(3.5), &schema).is_err());
+    }
+
+    #[test]
+    fn a_hostile_schema_is_refused_before_the_validator_runs() {
+        // A schema beyond the bounds never reaches the 2020-12 validator:
+        // the bounds check is the first gate, exactly as documented.
+        let mut deep = json!({"type": "object"});
+        for _ in 0..(MAX_SCHEMA_DEPTH + 1) {
+            deep = json!({"type": "object", "properties": {"n": deep}});
+        }
+        let error = validate_instance(&json!({}), &deep)
+            .expect_err("a hostile schema must be refused before validation");
+        assert_eq!(error.code(), ErrorCode::LimitExceeded, "{error}");
+    }
+
+    #[test]
+    fn a_schema_that_is_not_json_schema_is_refused() {
+        let bad = json!({"type": "not-a-real-type"});
+        let error = validate_instance(&json!("anything"), &bad)
+            .expect_err("an invalid schema must fail, not pass instances through");
+        assert!(
+            error.message().contains("JSON Schema"),
+            "the refusal names the meta-schema failure: {error}"
+        );
     }
 
     #[test]

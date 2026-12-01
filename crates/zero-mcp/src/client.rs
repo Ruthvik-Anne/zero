@@ -310,6 +310,18 @@ struct CachedCatalog {
     stored_at: Timestamp,
 }
 
+impl CachedCatalog {
+    /// The cached `inputSchema` for one tool, when the catalogue knows it
+    /// (T-MCP-13: `tools/call` arguments are validated against this).
+    fn input_schema(&self, name: &str) -> Option<&Value> {
+        self.catalog
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| &tool.input_schema)
+    }
+}
+
 /// The tool call kept between an `input_required` result and its one retry.
 ///
 /// No transport stream is kept open: the retry is a fresh JSON-RPC request
@@ -484,6 +496,15 @@ impl<T: Transport> Client<T> {
             .map(|entry| &entry.catalog)
     }
 
+    /// The cached `inputSchema` for one tool, when a fresh catalogue knows
+    /// it (T-MCP-13: `tools/call` validates its arguments against this).
+    fn cached_input_schema(&self, name: &str) -> Option<&Value> {
+        self.cache
+            .as_ref()
+            .filter(|entry| self.cache_is_fresh(entry))
+            .and_then(|entry| entry.input_schema(name))
+    }
+
     /// Drop the cached catalogue.
     pub fn invalidate_tools(&mut self) {
         self.cache = None;
@@ -599,6 +620,19 @@ impl<T: Transport> Client<T> {
                 ErrorCode::InvalidInput,
                 "MCP tool name must not be empty",
             ));
+        }
+        // T-MCP-13 (MCP-05): the arguments are validated against the tool's
+        // cached 2020-12 schema before the call leaves the client. A server
+        // that changed its schema between the catalogue read and the call is
+        // caught by the schema pin in the security layer, not here; here we
+        // enforce the schema we were last told about.
+        if let Some(schema) = self.cached_input_schema(name) {
+            crate::schema::validate_instance(&arguments, schema).map_err(|error| {
+                ZeroError::new(
+                    error.code(),
+                    format!("`{name}` arguments: {}", error.message()),
+                )
+            })?;
         }
         let params = json!({"name": name, "arguments": arguments});
         let result = self.exchange(METHOD_TOOLS_CALL, Some(params))?;

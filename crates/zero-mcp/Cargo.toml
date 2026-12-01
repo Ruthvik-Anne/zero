@@ -10,6 +10,10 @@ zero-store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# T-MCP-13: full JSON Schema 2020-12 validation of untrusted MCP tool schemas
+# ($ref, allOf/anyOf/oneOf, and the rest of the specification) — maintained
+# implementation, not hand-rolled.
+jsonschema = { version = "0.30", default-features = false }
 reqwest = { workspace = true }
 sha2 = { workspace = true }
 

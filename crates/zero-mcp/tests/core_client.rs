@@ -345,7 +345,9 @@ fn input_required_is_surfaced_but_not_retried() {
         "resultType": "input_required",
         "inputRequests": [{"kind": "elicitation", "message": "Which project?"}]
     }));
-    let called = client.tools_call("echo", json!({})).unwrap();
+    // The fixture's `echo` schema requires a string `text`; the argument
+    // validation (T-MCP-13) refuses calls without it.
+    let called = client.tools_call("echo", json!({"text": "hello"})).unwrap();
     assert_eq!(called.result_type, ResultType::InputRequired);
     assert!(called.input_requests.is_some());
     assert_eq!(
@@ -366,7 +368,8 @@ fn unknown_result_type_is_passed_through() {
         "resultType": "deferred",
         "content": []
     }));
-    let called = client.tools_call("echo", json!({})).unwrap();
+    // Same as above: the fixture schema requires `text`.
+    let called = client.tools_call("echo", json!({"text": "hello"})).unwrap();
     assert_eq!(
         called.result_type,
         ResultType::Other("deferred".to_string())
