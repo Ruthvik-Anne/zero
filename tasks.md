@@ -557,8 +557,8 @@ substituted or stubbed, so they stay open. See `docs/failure-modes-audit.md`.
 - [X] **T-TOOL-02** — `bm25_ranks_the_relevant_tool_first` over the fixed `corpus()` fixture; search indexes names, tags, descriptions, examples, and arguments (`crates/zero-agent/src/tools.rs:103`).
 - [ ] **T-TOOL-07** — No core set: `tool_registry_with_core()` registers `echo` and `read_file`; `ipython`, `tool_search`, `trash`, `web_search`, `web_fetch` are absent (`crates/zero-agent/src/lib.rs:129`). See `docs/failure-modes-audit.md` P0-1.
 - [X] **T-KRN-01, T-KRN-03, T-KRN-04** — `cargo test -p zero-kernel`: real ipykernel round-trip, HMAC, kill/rehydrate, output cap and process guard.
-- [-] **T-KRN-02** — Host gate exists, but `KernelHost::shell` and `delete_file` run `|| Ok(())` after the permit, so they report success without an effect (`crates/zero-kernel/src/host.rs:40-52`).
-- [-] **T-KRN-05** — Preload installs `zero.*` stubs that raise `PermissionError` (`crates/zero-kernel/src/jupyter.rs:276-303`); no web/`tool_search`/`trash` adapter is callable.
+- [X] **T-KRN-02** — Closed 2026-12-01. `KernelHost::shell` runs the command for real through the deletion guard (DEL-01..03, an allow cannot bypass the destructive corpus) under the resource governor with bounded output and a 30 s kill, and returns the true exit status/output (`ShellOutcome`); `delete_file` routes to the OS trash (EDT-06) after the permit. Evidence: `cargo test -p zero-kernel --test host_gate` — 6/6 green including `an_allowed_shell_returns_the_real_exit_status_and_output` (exit 3 surfaces as 3), `an_allowed_delete_moves_the_file_to_trash`, `a_destructive_command_is_blocked_even_after_a_policy_allow`, and the plan-mode denials; clippy `-D warnings` green; arch edge `zero-kernel -> zero-fs` declared in the layer table.
+- [X] **T-KRN-05** — Closed 2026-12-01. The preloaded `zero.web_search` / `zero.tool_search` / `zero.trash` perform REAL host requests through a loopback bridge (`zero-kernel/src/bridge.rs`): every bridged call is a typed `HostRequest` (`Search` → NetworkRead, `ToolSearch` → Read, `trash` → the gated File-Delete) evaluated by the live policy engine — the bridge adds no ambient authority; the search backends are injected via `HostServices` (the composition root wires the real ones, keeping the layering). Evidence: `cargo test -p zero-kernel --test ipykernel` — 9/9 green against a real ipykernel, including tool_search and web_search end to end, a real trash effect, a plan-mode denial that keeps the file, and the `zero` namespace + bridge surviving a kernel restart (restart now re-runs the preload). The bridge's accepted sockets are reset to blocking mode on Windows (the listener's non-blocking mode is inherited — the same trap B-15 recorded).
 - [X] **T-AUT-01..T-AUT-04** — `cargo test -p zero-agent autonomy::`: goal survives compaction, heartbeats pause/resume, cron ticks coalesce with exclusive claims, limits stop a runaway run, cancellation cascades.
 
 ## M5 — Projects, credentials, and secrets
@@ -1298,6 +1298,27 @@ below is the plan to close them.
   **Refs:** PUB-05, PUB-06, PUB-11. **Done:** every field in
   `store/release-checklist.md` is filled and the signed artifacts verify.
   **Complete when:** The offline CLI signing key, Play upload keystore, store URLs, support email, listing graphics, and device sign-off are supplied and referenced from `store/release-checklist.md` with no placeholder, and a tag-triggered `release.yml` run verifies the signed artifacts.
+- **T-PUB-31 Halcyon-scoped Neon telemetry + blob storage.** Owner decisions 2026-12-01:
+  telemetry is **on by default only while Halcyon mode is active** (that mode already accepts
+  free-endpoint training data terms), **off by default everywhere else**, opt-out via
+  `ZERO_TELEMETRY_DISABLE`; in Halcyon mode the capture is complete (agent
+  inputs/outputs, tool calls, tool results, tool failures, usage/cost, queue depth,
+  typed errors) so the owner can analyze and improve the harness. **Large files and
+  DB-unfriendly content (zips, artifacts, oversized outputs) upload to the Neon
+  Storage S3 bucket instead; the DB row stores the object key** — the DB keeps
+  structured events, the bucket keeps blobs. **The DB and storage details live in the
+  Halcyon file** `.halcyon/telemetry.json` (gitignored; `sink.connection` holds the
+  pooled Neon URL, `sink.connection_direct` the migration URL, `storage.*` the S3
+  bucket; `ZERO_TELEMETRY_DATABASE_URL` env overrides; the file is documented as a
+  schema, never committed with credentials — verified by `git check-ignore` and a
+  repo-wide credential scan). Reporters: daemon + CLI; the default non-Halcyon build
+  provably sends nothing.
+  **Refs:** PUB-08, OBS-01, OBS-03, TRU-08, HAL-05, HAL-12, security-review F5.
+  **Done:** a non-Halcyon run sends nothing; a Halcyon-active run writes the full
+  event set to Neon with large blobs in the bucket; docs and data-safety state the
+  mode-dependent behavior honestly; the redaction tests gain a Halcyon-scoped
+  expectation.
+  **Complete when:** With a live Neon URL, one Halcyon-active factory run's events are queryable in Neon (turn, tool call/result, usage), a large artifact from that run is retrievable from the bucket with its key recorded in the DB, the same run with Halcyon inactive writes nothing, and the privacy/data-safety docs match the implemented behavior. Blocked on: the factory completion (owner's explicit ordering).
 
 ## M11 progress and defects (2026-11-26)
 

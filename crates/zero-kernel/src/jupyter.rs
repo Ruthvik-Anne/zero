@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 use zero_types::error::{ErrorCode, Result, ZeroError};
 use zeromq::{DealerSocket, Socket, SocketRecv, SocketSend, SubSocket, ZmqMessage};
@@ -194,6 +195,10 @@ pub struct KernelClient {
     iopub: Option<SubSocket>,
     session: String,
     history: Vec<String>,
+    /// The attached host bridge (KRN-05): when present, the preloaded
+    /// `zero.*` tools call real host effects through it instead of raising
+    /// `PermissionError`.
+    host: Option<Arc<crate::bridge::HostBridge>>,
     pub last_lost: Option<String>,
     pub max_output_bytes: usize,
 }
@@ -230,6 +235,7 @@ impl KernelClient {
             iopub: None,
             session,
             history: Vec::new(),
+            host: None,
             last_lost: None,
             max_output_bytes: 1024 * 1024,
         };
@@ -298,6 +304,31 @@ class _ZeroBoundedPopen(_ZeroPopen):
 _zero_sp.Popen = _ZeroBoundedPopen
 "#;
         let _ = self.execute(bootstrap, Duration::from_secs(10))?;
+        // KRN-05: with a bridge attached, the stubs are rebound to real host
+        // calls; without one the PermissionError stubs stay (the honest state
+        // of a bridge-less kernel).
+        if let Some(bridge) = self.host.clone() {
+            let bootstrap = bridge_bootstrap(&bridge.url(), bridge.token());
+            let _ = self.execute(&bootstrap, Duration::from_secs(10))?;
+        }
+        self.history.clear();
+        Ok(())
+    }
+
+    /// Attach the host bridge (KRN-05): the preloaded `zero.web_search`,
+    /// `zero.tool_search`, and `zero.trash` become real, policy-gated host
+    /// calls routed through a loopback bridge. Every bridged effect is a
+    /// typed `HostRequest` evaluated by `engine`; the search implementations
+    /// are provided by the composition root via `services`.
+    pub fn attach_host(
+        &mut self,
+        engine: zero_policy::dispatch::PolicyEngine,
+        services: std::sync::Arc<dyn crate::bridge::HostServices>,
+    ) -> Result<()> {
+        let bridge = std::sync::Arc::new(crate::bridge::HostBridge::start(engine, services)?);
+        self.host = Some(bridge.clone());
+        let bootstrap = bridge_bootstrap(&bridge.url(), bridge.token());
+        let _ = self.execute(&bootstrap, Duration::from_secs(10))?;
         self.history.clear();
         Ok(())
     }
@@ -405,15 +436,18 @@ _zero_sp.Popen = _ZeroBoundedPopen
 
     /// Kill the kernel and start a new one on the same connection, replaying the
     /// successful cell history. In-flight work is reported in `last_lost`.
+    /// The preload (and the host bridge, when attached) is re-run so the `zero`
+    /// namespace survives the restart.
     pub fn restart(&mut self) -> Result<()> {
         let python = std::env::var("ZERO_PYTHON").unwrap_or_else(|_| default_python());
+        let history = self.history.clone();
         self.kill();
         std::thread::sleep(Duration::from_millis(200));
         self.spawn(&python)?;
         self.connect()?;
-        // Rehydrate from the log.
-        let history = self.history.clone();
-        self.history.clear();
+        // Rehydrate the namespace first (preload also clears the history of
+        // its own bootstrap cells), then replay the successful cells.
+        self.preload()?;
         for code in &history {
             if let Ok(outcome) = self.execute(code, Duration::from_secs(10)) {
                 if outcome.error.is_some() && self.last_lost.is_none() {
@@ -450,8 +484,7 @@ fn push_limited(target: &mut String, text: &str, limit: usize) {
     if target.len() >= limit {
         return;
     }
-    let remaining = limit - target.len();
-    if text.len() <= remaining {
+    let remaining = limit - target.len();    if text.len() <= remaining {
         target.push_str(text);
     } else {
         target.push_str(&text[..remaining]);
@@ -461,6 +494,49 @@ fn push_limited(target: &mut String, text: &str, limit: usize) {
 
 fn zmq_err(error: zeromq::ZmqError) -> ZeroError {
     ZeroError::new(ErrorCode::Unavailable, format!("zeromq: {error}"))
+}
+
+/// The KRN-05 preload half: rebind the `zero.*` stubs to real, policy-gated
+/// host calls through the loopback bridge at `url`, authenticated by
+/// `token`. Pure stdlib Python — no kernel dependencies.
+fn bridge_bootstrap(url: &str, token: &str) -> String {
+    format!(
+        r#"
+import json as _zero_json
+import urllib.request as _zero_urllib
+class _ZeroBridge:
+    def __init__(self, url, token):
+        self._url = url
+        self._token = token
+    def call(self, tool, args):
+        body = _zero_json.dumps({{"tool": tool, "args": args}}).encode("utf-8")
+        request = _zero_urllib.Request(
+            self._url,
+            data=body,
+            headers={{"Content-Type": "application/json", "X-Zero-Token": self._token}},
+        )
+        try:
+            with _zero_urllib.urlopen(request, timeout=60) as response:
+                payload = _zero_json.loads(response.read().decode("utf-8"))
+        except _zero_urllib.HTTPError as error:
+            raise RuntimeError("zero host bridge: HTTP {{}}".format(error.code))
+        except Exception as error:
+            raise RuntimeError("zero host bridge: {{}}".format(error))
+        if not payload.get("ok"):
+            raise RuntimeError("zero host bridge refused: {{}}".format(payload.get("message", "unknown")))
+        return payload.get("result")
+_zero_bridge = _ZeroBridge("{url}", "{token}")
+def _zero_web_search(query):
+    return _zero_bridge.call("web_search", {{"query": query}})
+def _zero_tool_search(query):
+    return _zero_bridge.call("tool_search", {{"query": query}})
+def _zero_trash(path):
+    return _zero_bridge.call("trash", {{"path": path}})
+zero.web_search = _zero_web_search
+zero.tool_search = _zero_tool_search
+zero.trash = _zero_trash
+"#
+    )
 }
 
 fn free_ports(count: usize) -> Result<Vec<u16>> {

@@ -49,7 +49,10 @@ pub const LAYERS: &[Layer] = &[
     Layer {
         name: "zero-kernel",
         level: 3,
-        may_depend_on: &["zero-types", "zero-store", "zero-policy"],
+        // `zero-fs` is the OS trash service the delete effect routes to
+        // (EDT-06, T-KRN-02): the kernel's own host gate may allow a delete,
+        // and the trash service is the component that performs it safely.
+        may_depend_on: &["zero-types", "zero-store", "zero-policy", "zero-fs"],
     },
     Layer {
         name: "zero-daemon-app",

@@ -132,3 +132,173 @@ fn bash_cell_state_does_not_leak_into_python() {
     assert!(out.stdout.trim().is_empty() || out.stdout.contains("None"), "{out:?}");
     client.stop();
 }
+
+// ---------------------------------------------------------------------------
+// KRN-05: with the host bridge attached, the preloaded `zero.*` tools perform
+// REAL host requests through the policy gate. The search backends are a test
+// seam (the composition root injects the real ones); the wire, the gate, and
+// the effects are real.
+
+use std::sync::Mutex;
+use zero_kernel::HostServices;
+use zero_policy::dispatch::PolicyEngine;
+use zero_policy::{Mode, Policy};
+use zero_types::protected::ProtectedPaths;
+
+struct RecordingServices {
+    queries: Mutex<Vec<(String, String)>>,
+}
+
+impl HostServices for RecordingServices {
+    fn web_search(&self, query: &str) -> zero_types::error::Result<serde_json::Value> {
+        self.queries
+            .lock()
+            .unwrap()
+            .push(("web_search".into(), query.to_string()));
+        Ok(serde_json::json!({
+            "results": [
+                {"title": "stubbed search hit", "url": "https://example.test/stub", "source": "test"}
+            ]
+        }))
+    }
+
+    fn tool_search(&self, query: &str) -> zero_types::error::Result<serde_json::Value> {
+        self.queries
+            .lock()
+            .unwrap()
+            .push(("tool_search".into(), query.to_string()));
+        Ok(serde_json::json!({
+            "tools": [
+                {"name": "bash", "description": "run a shell command", "score": 1.0},
+                {"name": "web_search", "description": "search the web", "score": 0.7}
+            ]
+        }))
+    }
+}
+
+fn auto_engine() -> PolicyEngine {
+    PolicyEngine::new(Policy::new(Mode::Auto, ProtectedPaths::for_current()))
+}
+
+fn plan_engine() -> PolicyEngine {
+    PolicyEngine::new(Policy::new(Mode::Plan, ProtectedPaths::for_current()))
+}
+
+#[test]
+fn a_preloaded_tool_search_performs_a_real_host_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut client) = start(dir.path()) else { return };
+    let services = std::sync::Arc::new(RecordingServices { queries: Mutex::new(Vec::new()) });
+    client.attach_host(auto_engine(), services.clone()).expect("attach the bridge");
+
+    // The kernel calls zero.tool_search; the real host dispatch answers.
+    let out = client
+        .execute(
+            r#"result = zero.tool_search("shell")"#,
+            Duration::from_secs(20),
+        )
+        .unwrap();
+    assert!(out.error.is_none(), "the preloaded call ran: {out:?}");
+
+    // Python state persists across cells: the result object is still there.
+    let out = client
+        .execute(
+            r#"import json; print(json.dumps(result))"#,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    assert!(out.stdout.contains("bash"), "the host's tool answer reached the kernel: {out:?}");
+    let logged = services.queries.lock().unwrap();
+    assert!(
+        logged.iter().any(|(tool, query)| tool == "tool_search" && query == "shell"),
+        "the host really received the search: {logged:?}"
+    );
+    client.stop();
+}
+
+#[test]
+fn a_preloaded_web_search_performs_a_real_host_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut client) = start(dir.path()) else { return };
+    let services = std::sync::Arc::new(RecordingServices { queries: Mutex::new(Vec::new()) });
+    client.attach_host(auto_engine(), services.clone()).expect("attach the bridge");
+
+    let out = client
+        .execute(
+            r#"hits = zero.web_search("zero factory"); print(hits["results"][0]["url"])"#,
+            Duration::from_secs(20),
+        )
+        .unwrap();
+    assert!(out.error.is_none(), "{out:?}");
+    assert!(
+        out.stdout.contains("https://example.test/stub"),
+        "the host's search answer reached the kernel: {out:?}"
+    );
+    let logged = services.queries.lock().unwrap();
+    assert!(
+        logged.iter().any(|(tool, query)| tool == "web_search" && query == "zero factory"),
+        "the host really received the search: {logged:?}"
+    );
+    client.stop();
+}
+
+#[test]
+fn a_preloaded_trash_moves_a_real_file_and_the_namespace_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut client) = start(dir.path()) else { return };
+    let services = std::sync::Arc::new(RecordingServices { queries: Mutex::new(Vec::new()) });
+    client.attach_host(auto_engine(), services).expect("attach the bridge");
+
+    // A real effect: the preloaded call trashes a real file through the
+    // policy gate and the OS trash service.
+    let target = dir.path().join("kernel-notes.txt");
+    std::fs::write(&target, b"trash me").unwrap();
+    let code = format!("zero.trash({:?})", target.display().to_string());
+    let out = client.execute(&code, Duration::from_secs(20)).unwrap();
+    assert!(out.error.is_none(), "the preloaded trash ran: {out:?}");
+    assert!(
+        !target.exists(),
+        "an allowed preloaded delete really removed the file (to the OS trash)"
+    );
+
+    // KRN-03: a restart re-runs the preload, so the `zero` namespace survives
+    // and the bridge still answers afterwards.
+    client.execute("marker = 'kept'", Duration::from_secs(10)).unwrap();
+    client.restart().expect("restart");
+    let out = client
+        .execute("print(hasattr(zero, 'trash'), marker)", Duration::from_secs(20))
+        .unwrap();
+    assert!(out.stdout.contains("True"), "the zero namespace survived the restart: {out:?}");
+    assert!(out.stdout.contains("kept"), "history replay worked: {out:?}");
+
+    let second = dir.path().join("kernel-notes-2.txt");
+    std::fs::write(&second, b"trash me too").unwrap();
+    let code = format!("zero.trash({:?})", second.display().to_string());
+    let out = client.execute(&code, Duration::from_secs(20)).unwrap();
+    assert!(out.error.is_none(), "the bridge answers after a restart: {out:?}");
+    assert!(!second.exists());
+    client.stop();
+}
+
+#[test]
+fn a_preloaded_trash_is_denied_in_plan_mode_and_the_file_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(mut client) = start(dir.path()) else { return };
+    let services = std::sync::Arc::new(RecordingServices { queries: Mutex::new(Vec::new()) });
+    client.attach_host(plan_engine(), services).expect("attach the bridge");
+
+    let target = dir.path().join("plan-keeps-me.txt");
+    std::fs::write(&target, b"staying").unwrap();
+    let code = format!("zero.trash({:?})", target.display().to_string());
+    let out = client.execute(&code, Duration::from_secs(20)).unwrap();
+    assert!(
+        out.error.is_some(),
+        "plan mode denies the preloaded delete through the bridge: {out:?}"
+    );
+    assert!(
+        out.error.as_deref().unwrap_or("").contains("refused"),
+        "the refusal is typed and surfaces in the kernel: {out:?}"
+    );
+    assert!(target.exists(), "a denied preloaded delete runs no effect");
+    client.stop();
+}

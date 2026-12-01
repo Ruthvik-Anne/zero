@@ -8,6 +8,12 @@ license.workspace = true
 zero-types = { workspace = true }
 zero-store = { workspace = true }
 zero-policy = { workspace = true }
+# The kernel delete effect routes to the OS trash (EDT-06), and the trash
+# service is the one component that refuses protected paths independently of
+# the policy (T-KRN-02, failure-modes audit P0-2).
+zero-fs = { workspace = true }
+# The KRN-05 host bridge mints a per-bridge random token.
+getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 zeromq = "0.7"

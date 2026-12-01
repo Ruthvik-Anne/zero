@@ -137,6 +137,14 @@ pub enum HostRequest {
     File { op: FileOp, path: std::path::PathBuf },
     Shell { command: String },
     Network { method: String, url: String },
+    /// A host web search on the kernel's behalf (KRN-05). The kernel has no
+    /// network stack of its own; the host performs the search and returns the
+    /// results, after the policy evaluates this request.
+    Search { query: String },
+    /// A host tool-registry search on the kernel's behalf (KRN-05). The
+    /// registry lives on the host; the kernel only sees the policy-gated
+    /// result.
+    ToolSearch { query: String },
     Credential { tag: String },
     Secret { tag: String },
     Mesh { peer: String },
@@ -163,6 +171,14 @@ impl HostRequest {
                     ActionClass::NetworkWrite
                 };
                 Action::new(class, "kernel.network", actor).with_arguments(serde_json::json!({"url": url, "method": method}))
+            }
+            HostRequest::Search { query } => {
+                Action::new(ActionClass::NetworkRead, "kernel.web_search", actor)
+                    .with_arguments(serde_json::json!({"query": query}))
+            }
+            HostRequest::ToolSearch { query } => {
+                Action::new(ActionClass::Read, "kernel.tool_search", actor)
+                    .with_arguments(serde_json::json!({"query": query}))
             }
             HostRequest::Credential { tag } => {
                 Action::new(ActionClass::Credential, "kernel.credential", actor).with_arguments(serde_json::json!({"tag": tag}))
