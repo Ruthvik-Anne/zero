@@ -125,10 +125,48 @@ pub use tools::{
     ToolTelemetry, Use,
 };
 pub use tree::{auto_name, ResumeView, SessionNode, SessionTree};
+pub use zero_types::protected::ProtectedPaths;
 
-/// The core tool set loaded by the loop: echo and read-only file access.
+pub mod core_tools;
+pub use core_tools::{IpythonTool, ToolSearchTool, TrashTool, WebFetchTool, WebSearchTool};
+
+/// The core tool set the loop loads every turn (TOOL-02): `ipython`,
+/// `tool_search`, `trash`, `web_search`, and `web_fetch`, each a real effect
+/// dispatched through the policy permit. `echo` and `read_file` stay
+/// registered for tests and the line client.
+///
+/// The search engines and the egress policy are composition inputs: an empty
+/// engine list makes `web_search` answer honestly that the stack is
+/// unconfigured rather than pretending; `web_fetch` uses the given
+/// [`zero_web::egress::NetworkPolicy`] (`Restricted` denies loopback and
+/// private targets — tests opt into `Full` for loopback fixtures).
 pub fn tool_registry_with_core() -> ToolRegistry {
+    registry_with(
+        Vec::new(),
+        zero_web::egress::NetworkPolicy::Restricted,
+        ProtectedPaths::for_current(),
+        std::env::temp_dir().join("zero-kernel"),
+    )
+}
+
+/// Compose the core registry with explicit configuration (the factory and
+/// tests inject engines and the loopback-allowing egress policy here).
+pub fn registry_with(
+    engines: Vec<std::sync::Arc<dyn zero_web::search::SearchEngine>>,
+    policy: zero_web::egress::NetworkPolicy,
+    protected: ProtectedPaths,
+    kernel_workdir: impl Into<std::path::PathBuf>,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
+    registry.register(Box::new(IpythonTool::new(kernel_workdir)));
+    registry.register(Box::new(TrashTool::new(protected)));
+    registry.register(Box::new(WebSearchTool::new(engines)));
+    registry.register(Box::new(WebFetchTool::new(policy)));
+    // tool_search indexes everything registered so far (plus itself), so the
+    // agent can discover the whole core set.
+    let existing: Vec<crate::tools::ToolMeta> =
+        registry.entries().map(|entry| entry.meta.clone()).collect();
+    registry.register(Box::new(ToolSearchTool::over(&existing)));
     registry.register(Box::new(EchoTool));
     registry.register(Box::new(ReadFileTool::default()));
     registry

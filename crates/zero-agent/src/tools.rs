@@ -101,18 +101,26 @@ pub struct SearchHit {
 
 /// BM25 over names (weighted), tags, descriptions, examples, and arguments.
 pub fn search(registry: &ToolRegistry, query: &str, limit: usize) -> Vec<SearchHit> {
+    let entries: Vec<&crate::r#loop::ToolEntry> = registry.entries().collect();
+    let metas: Vec<&ToolMeta> = entries.iter().map(|e| &e.meta).collect();
+    search_metas(&metas, query, limit)
+}
+
+/// The same BM25 over a snapshot of metas (the `tool_search` tool indexes a
+/// captured registry, so it can search what was composed without borrowing
+/// the live registry).
+pub fn search_metas(metas: &[&ToolMeta], query: &str, limit: usize) -> Vec<SearchHit> {
     let terms = tokenize(query);
     if terms.is_empty() {
         return Vec::new();
     }
-    let entries: Vec<&crate::r#loop::ToolEntry> = registry.entries().collect();
-    let docs: Vec<Vec<String>> = entries.iter().map(|e| tokenize(&document(&e.meta))).collect();
+    let docs: Vec<Vec<String>> = metas.iter().map(|meta| tokenize(&document(meta))).collect();
     let avg_len = docs.iter().map(|d| d.len() as f64).sum::<f64>() / docs.len().max(1) as f64;
     let n = docs.len() as f64;
     let k1 = 1.2;
     let b = 0.75;
     let mut hits = Vec::new();
-    for (entry, doc) in entries.iter().zip(&docs) {
+    for (meta, doc) in metas.iter().zip(&docs) {
         let mut score = 0.0;
         for term in &terms {
             let df = docs.iter().filter(|d| d.contains(term)).count() as f64;
@@ -123,12 +131,12 @@ pub fn search(registry: &ToolRegistry, query: &str, limit: usize) -> Vec<SearchH
             let tf = doc.iter().filter(|t| *t == term).count() as f64;
             let denom = tf + k1 * (1.0 - b + b * doc.len() as f64 / avg_len.max(1.0));
             score += idf * (tf * (k1 + 1.0)) / denom.max(0.0001);
-            if entry.meta.name.to_ascii_lowercase().contains(term) {
+            if meta.name.to_ascii_lowercase().contains(term) {
                 score += 2.0;
             }
         }
         if score > 0.0 {
-            hits.push(SearchHit { name: entry.meta.name.clone(), score, source: entry.meta.source });
+            hits.push(SearchHit { name: meta.name.clone(), score, source: meta.source });
         }
     }
     // Native tools win ties; higher score first.

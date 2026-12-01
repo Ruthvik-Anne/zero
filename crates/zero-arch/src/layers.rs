@@ -72,6 +72,10 @@ pub const LAYERS: &[Layer] = &[
             "zero-sched",
             "zero-model",
             "zero-review",
+            // The core tool set (TOOL-02): the kernel runs `ipython` and
+            // zero-web powers `web_search`/`web_fetch`.
+            "zero-kernel",
+            "zero-web",
         ],
     },
     Layer {

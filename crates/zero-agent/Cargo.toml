@@ -14,6 +14,12 @@ zero-tasks = { workspace = true }
 zero-sched = { workspace = true }
 zero-model = { workspace = true }
 zero-review = { workspace = true }
+# Core tool set (TOOL-02): the kernel runs `ipython`, the trash service backs
+# `trash`, and zero-web powers `web_search`/`web_fetch`.
+zero-kernel = { workspace = true }
+zero-web = { workspace = true }
+# The egress-guarded fetch transport (rustls, blocking; no native-tls).
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
