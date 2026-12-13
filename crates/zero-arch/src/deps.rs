@@ -224,8 +224,9 @@ mod tests {
 
     #[test]
     fn declared_but_unlisted_edge_is_rejected() {
-        // zero-agent may not depend on zero-web in the table.
-        let g = graph(&[("zero-agent", "zero-web")]);
+        // zero-agent may not depend on zero-mcp in the table (zero-web is
+        // declared for the TOOL-02 core tool set; zero-mcp is not).
+        let g = graph(&[("zero-agent", "zero-mcp")]);
         let v = check_graph(&g);
         assert!(v.iter().any(|x| matches!(x, Violation::UndeclaredDependency { .. })));
     }
