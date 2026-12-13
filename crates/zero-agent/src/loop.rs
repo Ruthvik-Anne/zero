@@ -49,6 +49,9 @@ pub struct RunOutcome {
     pub uncertain: Vec<String>,
     pub cancelled: bool,
     pub usage: Usage,
+    /// P0-6: set when the convergence guard stopped the run (consecutive
+    /// byte-identical tool calls) rather than the model finishing.
+    pub stopped_early: bool,
 }
 
 pub trait Tool {
@@ -297,6 +300,11 @@ pub struct AgentLoop {
     pub cancel: CancelToken,
     pub config: LoopConfig,
     pub engine: PolicyEngine,
+    /// Optional capability gate (P0-8): when present, checked before EVERY
+    /// provider request, never once at construction — a mode that expires or
+    /// is revoked stops the next turn. The loop holds the `zero_types::ModeGate`
+    /// seam; a higher layer supplies the Halcyon implementation.
+    pub mode_gate: Option<std::sync::Arc<dyn zero_types::ModeGate>>,
     clock: Arc<dyn Clock>,
 }
 
@@ -313,7 +321,26 @@ impl AgentLoop {
         engine: PolicyEngine,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self { provider, tools, journal, log, queue, cancel: CancelToken::new(), config, engine, clock }
+        Self {
+            provider,
+            tools,
+            journal,
+            log,
+            queue,
+            cancel: CancelToken::new(),
+            config,
+            engine,
+            mode_gate: None,
+            clock,
+        }
+    }
+
+    /// Require an active mode gate for every provider request (P0-8). The
+    /// loop refuses the turn — before any socket — while the gate is
+    /// inactive; the refusal is typed by the gate itself and recorded.
+    pub fn with_mode_gate(mut self, gate: std::sync::Arc<dyn zero_types::ModeGate>) -> Self {
+        self.mode_gate = Some(gate);
+        self
     }
 
     /// Change mode, persist it, and return the new policy version.
@@ -415,10 +442,28 @@ impl AgentLoop {
         }
 
         let mut final_text = String::new();
+        // P0-6 convergence control: the digest of one turn's tool calls.
+        // Three consecutive turns with byte-identical calls mean the loop is
+        // oscillating — the run stops with a diagnosis instead of spinning
+        // to `max_turns` and exiting as if it had simply finished.
+        let mut last_calls_digest: Option<u64> = None;
+        let mut repeated_identical_turns: u32 = 0;
+        const NO_PROGRESS_AFTER: u32 = 3;
         for turn in 0..self.config.max_turns {
             if self.cancel.is_cancelled() {
                 outcome.cancelled = true;
                 break;
+            }
+            // P0-8: the gate is checked before EVERY request, so a mode that
+            // expires or is revoked stops the next turn.
+            if let Some(gate) = &self.mode_gate {
+                if let Err(error) = gate.require_active() {
+                    self.log.append(
+                        self.now(),
+                        Entry::Info { text: format!("mode gate `{}` refused the turn", gate.label()) },
+                    )?;
+                    return Err(error);
+                }
             }
             if self.deliver_boundary()? {
                 self.cancel.cancel();
@@ -483,6 +528,50 @@ impl AgentLoop {
                     arguments: c.arguments.clone(),
                 })
                 .collect();
+
+            // P0-6: hash this turn's calls (name + arguments, order kept) and
+            // count consecutive identical turns. Repetition means the model
+            // is spinning, not progressing.
+            if !session_calls.is_empty() {
+                let mut digest = 0xcbf2_9ce4_8422_2325u64;
+                for call in &session_calls {
+                    for line in [&call.name, &serde_json::to_string(&call.arguments).unwrap_or_default()] {
+                        for byte in line.bytes() {
+                            digest ^= u64::from(byte);
+                            digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+                        }
+                        // separate fields so ("ab","c") != ("a","bc")
+                        digest ^= 0xff;
+                        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+                if last_calls_digest == Some(digest) {
+                    repeated_identical_turns += 1;
+                } else {
+                    repeated_identical_turns = 0;
+                    last_calls_digest = Some(digest);
+                }
+            } else {
+                // A turn with no tool calls is the normal exit below; it
+                // never counts as repetition.
+                repeated_identical_turns = 0;
+                last_calls_digest = None;
+            }
+            if repeated_identical_turns + 1 >= NO_PROGRESS_AFTER {
+                self.log.append(self.now(), Entry::Status {
+                    state: "no_progress".into(),
+                })?;
+                self.log.append(self.now(), Entry::Info {
+                    text: format!(
+                        "the loop repeated byte-identical tool calls for {} consecutive turns; \
+                         stopping instead of spinning to the turn limit",
+                        repeated_identical_turns + 1,
+                    ),
+                })?;
+                outcome.stopped_early = true;
+                break;
+            }
+
             self.log.append(self.now(), Entry::Message {
                 role: Role::Assistant,
                 text: response.text.clone(),
@@ -659,6 +748,149 @@ mod tests {
 
     fn call(id: &str, text: &str) -> ToolCall {
         ToolCall { id: id.into(), name: "echo".into(), arguments: serde_json::json!({"text": text}) }
+    }
+
+    // ------------------------------------------------------------------
+    // P0-8: the mode gate refuses the loop's turns while inactive, and the
+    // refusal is typed and recorded; an active gate lets the turn through.
+    // ------------------------------------------------------------------
+
+    struct DenyGate;
+
+    impl zero_types::ModeGate for DenyGate {
+        fn require_active(&self) -> zero_types::error::Result<()> {
+            Err(zero_types::error::ZeroError::new(
+                zero_types::error::ErrorCode::PolicyDenied,
+                "the mode is not active for this project",
+            ))
+        }
+        fn label(&self) -> String {
+            "denied-gate".into()
+        }
+    }
+
+    struct AllowGate;
+
+    impl zero_types::ModeGate for AllowGate {
+        fn require_active(&self) -> zero_types::error::Result<()> {
+            Ok(())
+        }
+        fn label(&self) -> String {
+            "allow-gate".into()
+        }
+    }
+
+    #[test]
+    fn an_inactive_mode_gate_refuses_every_turn_before_the_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        // The scripted provider would answer; the gate stops the FIRST turn,
+        // so a call-counting provider proves no request was ever issued.
+        let turns = vec![ScriptTurn::text("should never be reached")];
+        let mut agent = setup(dir.path(), turns);
+        agent = AgentLoop::new(
+            agent.provider,
+            agent.tools,
+            agent.journal,
+            agent.log,
+            agent.queue,
+            LoopConfig { model: "scripted-1".into(), retry_sleep: false, ..LoopConfig::default() },
+            agent.engine,
+            Arc::new(FakeClock::at(1_700_000_000_000)),
+        )
+        .with_mode_gate(Arc::new(DenyGate));
+
+        let error = agent.run("gated work").unwrap_err();
+        assert_eq!(error.code(), zero_types::error::ErrorCode::PolicyDenied);
+        assert!(error.message().contains("not active"), "{error}");
+        // The refusal is recorded in the log.
+        let records = agent.log.records().unwrap();
+        assert!(
+            records.iter().any(|record| matches!(
+                &record.entry,
+                Entry::Info { text } if text.contains("denied-gate")
+            )),
+            "the gate refusal is in the log"
+        );
+    }
+
+    #[test]
+    fn an_active_mode_gate_lets_the_turn_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = vec![
+            ScriptTurn::tool_call(call("c1", "hi")).with_usage(Usage::default()),
+            ScriptTurn::text("done").with_usage(Usage::default()),
+        ];
+        let mut agent = setup(dir.path(), turns);
+        agent = AgentLoop::new(
+            agent.provider,
+            agent.tools,
+            agent.journal,
+            agent.log,
+            agent.queue,
+            LoopConfig { model: "scripted-1".into(), retry_sleep: false, ..LoopConfig::default() },
+            agent.engine,
+            Arc::new(FakeClock::at(1_700_000_000_000)),
+        )
+        .with_mode_gate(Arc::new(AllowGate));
+        let outcome = agent.run("gated work").unwrap();
+        assert_eq!(outcome.turns.len(), 2);
+        assert_eq!(outcome.final_text, "done");
+    }
+
+    // ------------------------------------------------------------------
+    // P0-6: the convergence guard stops a spinning loop with a diagnosis.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn repeated_identical_tool_calls_stop_the_loop_with_a_no_progress_status() {
+        let dir = tempfile::tempdir().unwrap();
+        // The same byte-identical call, over and over: a model spinning in a
+        // loop. The guard must stop it before `max_turns` and say why.
+        let spinning: Vec<ScriptTurn> = (0..10)
+            .map(|index| {
+                ScriptTurn::tool_call(call("c1", "same")).with_usage(Usage::default())
+            })
+            .collect();
+        let mut agent = setup(dir.path(), spinning);
+        agent.config.max_turns = 10;
+        let outcome = agent.run("spin").unwrap();
+
+        assert!(
+            outcome.stopped_early,
+            "the convergence guard stopped the spin: {:?}",
+            outcome.turns.len()
+        );
+        assert!(outcome.turns.len() < 10, "stopped before the turn limit");
+        let records = agent.log.records().unwrap();
+        assert!(
+            records.iter().any(|record| matches!(
+                &record.entry,
+                Entry::Status { state } if state == "no_progress"
+            )),
+            "the log records the no_progress status"
+        );
+        assert!(
+            records.iter().any(|record| matches!(
+                &record.entry,
+                Entry::Info { text } if text.contains("repeated byte-identical")
+            )),
+            "the log carries the diagnosis"
+        );
+    }
+
+    #[test]
+    fn distinct_calls_never_trip_the_convergence_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = vec![
+            ScriptTurn::tool_call(call("c1", "first")).with_usage(Usage::default()),
+            ScriptTurn::tool_call(call("c2", "second")).with_usage(Usage::default()),
+            ScriptTurn::tool_call(call("c3", "third")).with_usage(Usage::default()),
+            ScriptTurn::text("finished naturally").with_usage(Usage::default()),
+        ];
+        let mut agent = setup(dir.path(), turns);
+        let outcome = agent.run("progress normally").unwrap();
+        assert!(!outcome.stopped_early, "distinct calls are progress");
+        assert_eq!(outcome.final_text, "finished naturally");
     }
 
     #[test]

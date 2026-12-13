@@ -21,6 +21,10 @@ pub enum ProtectedKind {
     Journal,
     CredentialStore,
     PolicyFile,
+    /// A test file or directory (P0-7): the agent may not silently weaken,
+    /// delete, or rewrite tests. The human route is an explicit review; the
+    /// refusal names it.
+    TestPath,
 }
 
 impl ProtectedKind {
@@ -35,7 +39,15 @@ impl ProtectedKind {
             ProtectedKind::Journal => "a Zero journal",
             ProtectedKind::CredentialStore => "the credential store",
             ProtectedKind::PolicyFile => "a policy or trust file",
+            ProtectedKind::TestPath => {
+                "a test file or directory; the agent cannot modify tests — route the change through a human review"
+            }
         }
+    }
+
+    /// True when this kind protects test integrity (P0-7).
+    pub fn is_test_integrity(self) -> bool {
+        matches!(self, ProtectedKind::TestPath)
     }
 }
 
@@ -196,6 +208,26 @@ impl ProtectedPaths {
         if norm.parts.iter().any(|p| p == ".zero") {
             return refusal(ProtectedKind::ZeroDirectory);
         }
+        // P0-7: test integrity. A `tests` directory component or a
+        // test-shaped file name is protected from agent writes: the agent
+        // cannot weaken assertions, delete a suite, or rewrite test bodies
+        // silently. A human routes the change explicitly.
+        if norm.parts.iter().any(|part| part == "tests" || part == "__tests__" || part == "test") {
+            return refusal(ProtectedKind::TestPath);
+        }
+        if let Some(name) = norm.parts.last() {
+            let stem = name.split('.').next().unwrap_or(name);
+            if stem.starts_with("test_")
+                || stem.ends_with("_test")
+                || stem == "conftest"
+                || name.ends_with(".test.ts")
+                || name.ends_with(".test.js")
+                || name.ends_with(".spec.ts")
+                || name.ends_with(".spec.js")
+            {
+                return refusal(ProtectedKind::TestPath);
+            }
+        }
         if self.starts_with_path(&norm, &self.data_root) {
             let lower = norm.text.to_ascii_lowercase();
             if lower.contains("audit") {
@@ -263,12 +295,30 @@ mod tests {
             (r"C:\Users\example\AppData\Local\Zero\journals\turn.journal", ProtectedKind::Journal),
             (r"C:\Users\example\AppData\Roaming\Zero\credentials\openai.json", ProtectedKind::CredentialStore),
             (r"C:\work\proj\.zero\policy.toml", ProtectedKind::PolicyFile),
+            // P0-7: test integrity — the agent cannot touch tests silently.
+            (r"C:\work\proj\tests\bypass.rs", ProtectedKind::TestPath),
+            (r"C:\work\proj\crates\zero-kernel\tests\ipykernel.rs", ProtectedKind::TestPath),
+            (r"C:\work\proj\test\regressions\main.rs", ProtectedKind::TestPath),
+            (r"C:\work\proj\src\lib.test.ts", ProtectedKind::TestPath),
+            (r"C:\work\proj\pkg\spec\flows.spec.ts", ProtectedKind::TestPath),
+            (r"C:\work\proj\tests\conftest.py", ProtectedKind::TestPath),
         ];
         for (path, kind) in cases {
             let refusal = p.classify(Path::new(path)).unwrap_or_else(|| panic!("{path} must be protected"));
             assert_eq!(refusal.kind, kind, "{path}");
             assert!(!refusal.reason.is_empty());
         }
+    }
+
+    #[test]
+    fn test_path_refusals_name_the_human_route() {
+        let p = classifier();
+        let refusal = p
+            .classify(Path::new(r"C:\work\proj\tests\bypass.rs"))
+            .expect("test files are protected");
+        assert_eq!(refusal.kind, ProtectedKind::TestPath);
+        assert!(refusal.reason.contains("human review"), "{}", refusal.reason);
+        assert!(ProtectedKind::TestPath.is_test_integrity());
     }
 
     #[test]

@@ -19,3 +19,24 @@ __pycache__/
 
 # the daemon's loopback self-test scratch dir (created in cwd without --data-dir)
 /.zero-daemon/
+
+# Halcyon-mode machine-local configuration, including the telemetry sink's
+# database credentials (.halcyon/telemetry.json). Never committed.
+/.halcyon/
+
+# Former TypeScript workspace was moved to the ignored /old/ backup and
+# deleted from the tree. Do not re-add it at the root.
+/packages/
+
+# Non-production scripts (bench/profile/stats/cost) likewise live only in
+# the ignored /old/scripts/ backup. Production scripts remain tracked.
+/scripts/bench-*.mjs
+/scripts/boot-bench.mjs
+/scripts/cost.ts
+/scripts/edit-tool-stats.mjs
+/scripts/profile-coding-agent-node.mjs
+/scripts/read-tool-stats.mjs
+/scripts/session-context-stats.mjs
+/scripts/session-transcripts.ts
+/scripts/stats.ts
+/scripts/tool-stats.ts
