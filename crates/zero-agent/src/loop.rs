@@ -847,7 +847,7 @@ mod tests {
         // The same byte-identical call, over and over: a model spinning in a
         // loop. The guard must stop it before `max_turns` and say why.
         let spinning: Vec<ScriptTurn> = (0..10)
-            .map(|index| {
+            .map(|_| {
                 ScriptTurn::tool_call(call("c1", "same")).with_usage(Usage::default())
             })
             .collect();
