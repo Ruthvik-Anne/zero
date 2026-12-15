@@ -146,15 +146,35 @@ impl Provider for OllamaProvider {
 }
 
 pub fn request_body(request: &CompletionRequest, model: &str, tools: bool) -> serde_json::Value {
+    // Ollama chat templates (for example Qwen/KAT-Coder's) reject a system
+    // message that is not the first message. The loop pins the goal and
+    // compaction summary as later system messages so a short-context model
+    // attends to them; keep the leading system prompt as `system` and deliver
+    // later system notes as `user` reminders instead of failing the request.
+    let mut system_emitted = false;
+    let mut leading = true;
     let messages: Vec<serde_json::Value> = request
         .messages
         .iter()
         .map(|m: &Message| {
             let role = match m.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
+                Role::System if leading && !system_emitted => {
+                    system_emitted = true;
+                    "system"
+                }
+                Role::System => "user",
+                Role::User => {
+                    leading = false;
+                    "user"
+                }
+                Role::Assistant => {
+                    leading = false;
+                    "assistant"
+                }
+                Role::Tool => {
+                    leading = false;
+                    "tool"
+                }
             };
             let mut value = serde_json::json!({"role": role, "content": m.content});
             if !m.tool_calls.is_empty() {
@@ -338,6 +358,41 @@ mod tests {
         let support = detect_tool_support(&serde_json::json!({}));
         assert!(!support.supported);
         assert!(support.reason.contains("not assumed"));
+    }
+
+    #[test]
+    fn trailing_system_notes_are_delivered_as_user_reminders() {
+        let request = CompletionRequest::new(
+            "kat",
+            vec![
+                Message::system("system prompt"),
+                Message::user("task"),
+                Message::system("Pinned final goal: keep working"),
+            ],
+        );
+        let body = request_body(&request, "kat", true);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "system prompt");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"], "Pinned final goal: keep working");
+        assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn a_system_message_after_the_first_is_never_sent_as_system() {
+        let request = CompletionRequest::new(
+            "kat",
+            vec![
+                Message::user("first"),
+                Message::system("late system"),
+                Message::system("another"),
+            ],
+        );
+        let body = request_body(&request, "kat", false);
+        let messages = body["messages"].as_array().unwrap();
+        assert!(messages.iter().all(|m| m["role"] != "system"), "{body}");
     }
 
     #[test]

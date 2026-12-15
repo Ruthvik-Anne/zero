@@ -3,8 +3,15 @@
 //! Cutting never orphans a tool result: if the cut would start at a `tool`
 //! message, it moves back to the assistant message that made the call.
 
+use zero_model::Message;
 use zero_store::session::{Entry, Record, Role, SessionLog};
 use zero_types::error::Result;
+
+/// State key for the current task under the pinned goal. The loop persists it
+/// through `AgentLoop::set_task` and re-states it in every compaction summary.
+/// The goal itself uses `autonomy::GOAL_KEY`, which is already retained by
+/// compaction (`visible_slice` keeps every `State` entry).
+pub const TASK_STATE_KEY: &str = "factory.task";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactionConfig {
@@ -126,6 +133,77 @@ pub fn compact(
     Ok(outcome)
 }
 
+/// Rough token estimate for a transcript: about four bytes per token plus a
+/// small per-message overhead. Deliberately conservative: the loop compacts
+/// slightly early rather than letting a short-context model overflow.
+pub fn estimate_tokens(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            let calls: usize = message
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    call.name.len().div_ceil(4) + call.arguments.to_string().len().div_ceil(4)
+                })
+                .sum();
+            4 + message.content.len().div_ceil(4) + calls
+        })
+        .sum()
+}
+
+/// The latest value for a `state` key in a transcript (newest wins).
+pub fn latest_state<'a>(records: &'a [Record], key: &str) -> Option<&'a serde_json::Value> {
+    records.iter().rev().find_map(|record| match &record.entry {
+        Entry::State { key: entry_key, value } if entry_key == key => Some(value),
+        _ => None,
+    })
+}
+
+/// Truncate to at most `cap` bytes on a UTF-8 boundary and say how much was
+/// removed. `cap == 0` disables the cap. Slow local models read a capped tool
+/// result far faster than a full one, and the loop records the reduction.
+pub fn cap_bytes(text: &str, cap: usize) -> String {
+    if cap == 0 || text.len() <= cap {
+        return text.to_string();
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let removed = text.len() - end;
+    format!("{}\n[... truncated {removed} bytes to keep the context small ...]", &text[..end])
+}
+
+/// Inputs for a deterministic compaction summary. No provider call is made:
+/// a slow local model must not spend a turn summarising itself.
+pub struct SummaryInput<'a> {
+    pub goal: Option<&'a str>,
+    pub task: Option<&'a str>,
+    pub recent: &'a [String],
+}
+
+/// Render a compaction summary that always keeps the final goal and the
+/// current task, so a short-context model can resume without the old turns.
+pub fn render_summary(input: &SummaryInput<'_>) -> String {
+    let mut out = String::from("Durable state carried through compaction.\n");
+    if let Some(goal) = input.goal {
+        out.push_str(&format!("Final goal (never lose it): {goal}\n"));
+    }
+    if let Some(task) = input.task {
+        out.push_str(&format!("Current task: {task}\n"));
+    }
+    if !input.recent.is_empty() {
+        out.push_str("Last messages before the cut:\n");
+        for line in input.recent {
+            out.push_str("- ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +321,69 @@ mod tests {
         assert!(!outcome.compacted);
         assert_eq!(outcome.removed_entries, 0);
         assert_eq!(log.meta().generation, 1);
+    }
+
+    #[test]
+    fn token_estimate_is_conservative_and_counts_tool_calls() {
+        assert_eq!(estimate_tokens(&[]), 0);
+        let plain = vec![Message::user("12345678")]; // 8 bytes -> 2 tokens + 4 header
+        assert_eq!(estimate_tokens(&plain), 6);
+        let with_call = vec![Message {
+            role: zero_model::Role::Assistant,
+            content: "hi".into(),
+            tool_calls: vec![zero_model::ToolCall {
+                id: "c1".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"text": "abcdefgh"}),
+            }],
+            tool_call_id: None,
+        }];
+        assert!(estimate_tokens(&with_call) > estimate_tokens(&plain));
+    }
+
+    #[test]
+    fn cap_bytes_truncates_on_a_utf8_boundary_and_reports_the_loss() {
+        assert_eq!(cap_bytes("short", 100), "short");
+        assert_eq!(cap_bytes("short", 0), "short");
+
+        // 200 ASCII bytes: cap at 50 keeps 50 and reports 150 removed.
+        let text = "x".repeat(200);
+        let capped = cap_bytes(&text, 50);
+        assert!(capped.starts_with(&"x".repeat(50)));
+        assert!(capped.contains("truncated 150 bytes"), "{capped}");
+
+        // Multibyte content never splits a codepoint.
+        let emoji = "é".repeat(60); // 120 bytes
+        let capped = cap_bytes(&emoji, 7); // 7 is not a boundary
+        assert!(capped.starts_with(&"é".repeat(3)));
+        assert!(std::str::from_utf8(capped.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn summary_always_keeps_the_goal_and_the_current_task() {
+        let recent = vec!["fixed the parser".to_string()];
+        let summary = render_summary(&SummaryInput {
+            goal: Some("ship the delta factory"),
+            task: Some("wire the ollama provider"),
+            recent: &recent,
+        });
+        assert!(summary.contains("Final goal (never lose it): ship the delta factory"));
+        assert!(summary.contains("Current task: wire the ollama provider"));
+        assert!(summary.contains("- fixed the parser"));
+
+        let bare = render_summary(&SummaryInput { goal: None, task: None, recent: &[] });
+        assert!(!bare.contains("Final goal"));
+        assert!(!bare.contains("Current task"));
+    }
+
+    #[test]
+    fn latest_state_returns_the_newest_value_for_a_key() {
+        let records = vec![
+            Record { seq: 0, ts: 0, entry: Entry::State { key: TASK_STATE_KEY.into(), value: serde_json::json!("first") } },
+            Record { seq: 1, ts: 0, entry: Entry::State { key: "other".into(), value: serde_json::json!("x") } },
+            Record { seq: 2, ts: 0, entry: Entry::State { key: TASK_STATE_KEY.into(), value: serde_json::json!("second") } },
+        ];
+        assert_eq!(latest_state(&records, TASK_STATE_KEY), Some(&serde_json::json!("second")));
+        assert_eq!(latest_state(&records, "missing"), None);
     }
 }

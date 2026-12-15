@@ -9,8 +9,11 @@ pub mod audit;
 pub mod autonomy;
 pub mod compaction;
 pub mod context;
+pub mod delegate;
 pub mod eval_suite;
 pub mod export;
+pub mod factory;
+pub mod harness;
 pub mod r#loop;
 pub mod mobile_offline;
 pub mod monitor;
@@ -25,10 +28,27 @@ pub mod security_suite;
 pub mod self_improve;
 pub mod tools;
 pub mod tree;
+pub mod workspace_tools;
 
 pub use r#loop::{
     AgentLoop, CancelToken, EchoTool, LoopConfig, ReadFileTool, RunOutcome, Tool, ToolEntry,
     ToolRegistry, ToolResult, TurnRecord,
+};
+pub use compaction::{CompactionConfig, CompactionHook, CompactionOutcome};
+pub use delegate::{
+    ChildRun, DelegateConfig, DelegateTool, ProviderFactory, ScriptedFactory,
+};
+pub use factory::{
+    factory_system_prompt, run_factory, FactoryOptions, FactoryRun, OllamaProviderFactory,
+    DEFAULT_CHILD_SUMMARY_BYTES, DEFAULT_CHILD_TURNS, DEFAULT_FACTORY_MODEL,
+    DEFAULT_OLLAMA_URL, DEFAULT_PROVIDER_TIMEOUT_MS,
+};
+pub use harness::{recovery_prompt, StallDetector, StallReason, DEFAULT_STALL_THRESHOLD};
+pub use workspace_tools::{
+    register_workspace_tools, Workspace, WorkspaceEditFileTool, WorkspaceReadFileTool,
+    WorkspaceRunCommandTool, WorkspaceWriteFileTool, COMMAND_OUTPUT_CAP_BYTES,
+    DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_READ_BYTES, DEFAULT_READ_LINES, MAX_COMMAND_TIMEOUT_MS,
+    MAX_READ_LINES,
 };
 pub use audit::{
     audit_tasks, check_profile, open_project_task_store, panel_entries, panel_task_for_unit,

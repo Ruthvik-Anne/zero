@@ -7,6 +7,7 @@
 mod line;
 mod opencode_serve;
 mod login;
+mod factory_cmd;
 
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -23,6 +24,7 @@ const VERBS: &[&str] = &[
     "login",
     "logout",
     "doctor",
+    "factory",
     "install",
     "update",
     "uninstall",
@@ -48,6 +50,7 @@ fn main() -> ExitCode {
         "login" => login::login(rest),
         "logout" => login::logout(rest),
         "doctor" => doctor(rest),
+        "factory" => factory_cmd::factory(rest, data_root(rest)),
         "install" => install(rest),
         "update" => update(rest),
         "uninstall" => uninstall(rest),
@@ -81,6 +84,7 @@ verbs:
   logout <provider>                remove a provider's credentials
   doctor [--json]                  diagnose this installation
   doctor --opencode-serve [URL]    check gated free models (Halcyon mode required)
+  factory --workspace DIR --goal TEXT  run the SWE factory loop with local Ollama
   install [--non-interactive]      install binaries and services
   update [--check]                 apply or check a signed update
   uninstall [--purge]              remove Zero; offer to trash its data

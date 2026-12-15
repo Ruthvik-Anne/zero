@@ -62,19 +62,35 @@ cargo run -p xtask -- check-docs
 `check-docs` runs the traceability and crate-direction gates. It does not check
 documentation links.
 
-## Packaged install (planned)
+## Packaged install
 
-The `zero install` verb exists but is a placeholder:
+Release 1.0.0 ships a one-command installer. It downloads the GitHub release
+archive for this platform, verifies its SHA-256, and installs the `zero`
+executable without administrator rights:
 
-```text
-install: verified installer wiring lands with the release milestone
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ruthvik-Anne/zero/main/install.sh | sh
 ```
 
-Do not treat it as an installation. The release manifest, Ed25519 signature,
-artifact naming, SBOM, update, and uninstall libraries exist in
-`zero_cli::packaging`, `zero_cli::update`, and `zero_cli::uninstall`; the host
-installer that downloads and registers a signed release is still planned. See
-[`packaging.md`](packaging.md).
+Pin a version, a prefix, or a fork with environment variables:
+
+```sh
+ZERO_VERSION=1.0.0 ZERO_PREFIX="$HOME/.local" \
+  sh install.sh
+
+ZERO_GITHUB_REPO=Ruthvik-Anne/zero sh install.sh
+```
+
+Useful flags: `--version VERSION`, `--prefix DIR`, `--plain`, `--uninstall`.
+The installer refuses an artifact whose checksum does not match, installs
+atomically through a lock, and never edits a shell profile unless
+`ZERO_UPDATE_PATH=1` is set.
+
+The `zero install` verb remains a placeholder for the signed in-process update
+path; `install.sh` is the supported download-and-install surface. The release
+manifest, Ed25519 signature, artifact naming, SBOM, update, and uninstall
+libraries live in `zero_cli::packaging`, `zero_cli::update`, and
+`zero_cli::uninstall`. See [`packaging.md`](packaging.md).
 
 ## First run
 
@@ -86,7 +102,7 @@ zero doctor
 `zero --version` prints the version and protocol:
 
 ```text
-zero 0.1.0 (protocol 1)
+zero 1.0.0 (protocol 1)
 ```
 
 `zero doctor` creates the data, config, cache, and state directories if needed,
@@ -101,7 +117,7 @@ doctor: 6 checks, 0 failed
   ok    cache_dir: ...
   ok    store: schema 1, journal wal, ...
   ok    offline: local operation does not require a network
-versions: zero 0.1.0, protocol 1, os windows
+versions: zero 1.0.0, protocol 1, os windows
 ```
 
 Exit code is `0` when every check passes and `1` when one fails. For scripts:
@@ -258,7 +274,7 @@ the contract for this build.
 
 | Step | Command | Expected |
 |---|---|---|
-| 1 | `zero --version` | `zero 0.1.0 (protocol 1)`, exit 0. |
+| 1 | `zero --version` | `zero 1.0.0 (protocol 1)`, exit 0. |
 | 2 | `zero doctor` | `6 checks, 0 failed`, exit 0. |
 | 3 | `zero doctor --json` | A JSON object with a `checks` array. |
 | 4 | `zero-doctor` | A human report with 13 checks, including `daemon: not contacted`. |
@@ -276,7 +292,7 @@ is a permission, disk, or path problem, the failing check names the path.
 | Area | State |
 |---|---|
 | Interactive TUI and the agent session UI | Library and protocol work exist; no interactive binary is wired. `resume --line --script` is a test-only client. |
-| Packaged install, signed update, uninstall | Libraries and tests exist; `zero install`, `zero update`, and `zero uninstall` are stubs. |
+| Packaged install, signed update, uninstall | `install.sh` downloads and verifies the 1.0.0 release; `zero install`, `zero update`, and `zero uninstall` remain stubs. |
 | `zero login` / `zero logout` | Store and sign-in flows exist; the login verb is not wired. |
 | Service registration | Unit rendering and lifecycle seam exist; host registration is not wired. |
 | Project creation verb | Library creation exists; first-open creation is not reachable from this CLI. |

@@ -18,6 +18,7 @@ use zero_policy::{Action, ActionClass, Actor, Permit, PolicyEngine};
 use zero_types::error::{ErrorCode, Result, ZeroError};
 use zero_types::id::Clock;
 
+use crate::compaction::{self, CompactionConfig};
 use crate::queue::MessageQueue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +40,10 @@ pub struct TurnRecord {
     pub retries: u32,
     #[serde(default)]
     pub policy_version: u64,
+    /// Bytes of model reasoning captured for this turn. The full text is a
+    /// durable `thinking` entry in the session log.
+    #[serde(default)]
+    pub thinking_bytes: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -135,7 +140,7 @@ impl ToolRegistry {
         self.tools.values().map(|entry| entry.meta.to_schema()).collect()
     }
 
-    fn call_internal(&mut self, name: &str, args: &serde_json::Value) -> Result<String> {
+    pub(crate) fn call_internal(&mut self, name: &str, args: &serde_json::Value) -> Result<String> {
         let entry = self.tools.get_mut(name).ok_or_else(|| {
             ZeroError::new(ErrorCode::NotFound, format!("unknown tool `{name}`"))
         })?;
@@ -254,10 +259,16 @@ struct LoopSink {
     cancel: CancelToken,
     text: String,
     cancelled: bool,
+    /// Milliseconds since the run started at the last provider event. The
+    /// watchdog reads this to distinguish a slow stream from a dead call.
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    started: std::time::Instant,
 }
 
 impl EventSink for LoopSink {
     fn event(&mut self, event: ProviderEvent) -> Control {
+        self.progress
+            .store(self.started.elapsed().as_millis() as u64, Ordering::SeqCst);
         if self.cancel.is_cancelled() {
             self.cancelled = true;
             return Control::Cancel;
@@ -269,6 +280,77 @@ impl EventSink for LoopSink {
     }
 }
 
+/// Cancels a provider call that stops making progress. Dropping the guard stops
+/// the monitor thread, so every early return from `run` cleans up.
+struct Watchdog {
+    done: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watchdog {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        timeout_ms: u64,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+        cancel: CancelToken,
+        timed_out: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
+        started: std::time::Instant,
+    ) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_thread = done.clone();
+        let handle = std::thread::spawn(move || {
+            while !done_thread.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if done_thread.load(Ordering::SeqCst) {
+                    break;
+                }
+                // Tools and local work may legitimately run for a long time;
+                // only a live provider call is subject to the stall timeout.
+                if !active.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let last = progress.load(Ordering::SeqCst);
+                let now = started.elapsed().as_millis() as u64;
+                if now.saturating_sub(last) > timeout_ms {
+                    timed_out.store(true, Ordering::SeqCst);
+                    cancel.cancel();
+                    break;
+                }
+            }
+        });
+        Self { done, handle: Some(handle) }
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn calls_digest(calls: &[SessionToolCall]) -> Option<u64> {
+    if calls.is_empty() {
+        return None;
+    }
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    for call in calls {
+        for line in [&call.name, &serde_json::to_string(&call.arguments).unwrap_or_default()] {
+            for byte in line.bytes() {
+                digest ^= u64::from(byte);
+                digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            // Separate fields so ("ab","c") != ("a","bc").
+            digest ^= 0xff;
+            digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Some(digest)
+}
+
 #[derive(Debug, Clone)]
 pub struct LoopConfig {
     pub model: String,
@@ -277,16 +359,83 @@ pub struct LoopConfig {
     pub retry: RetryPolicy,
     /// Sleep between retries. Tests disable it; production leaves it on.
     pub retry_sleep: bool,
+    /// Cap on one provider response, in tokens. `None` leaves the adapter's
+    /// default. A tight cap keeps a 2 tok/s model from emitting for an hour.
+    pub max_output_tokens: Option<u32>,
+    /// Transcript budget in tokens. The loop estimates the transcript before
+    /// every request and compacts older turns when it is over budget. `0`
+    /// disables automatic compaction.
+    pub context_budget_tokens: usize,
+    /// Cut-point rules for automatic compaction (how many recent messages to
+    /// keep verbatim, and the minimum number of removed messages).
+    pub compaction: CompactionConfig,
+    /// Pin the active goal as the last system message on every request and in
+    /// every compaction summary. Keeps a short-context model on objective.
+    pub pin_goal: bool,
+    /// Cap one tool result before it enters the log, in bytes. `0` disables
+    /// the cap. Large results are truncated with a visible marker.
+    pub tool_output_cap_bytes: usize,
+    /// How many times a stalled turn may be recovered with a fresh directive
+    /// before the run stops. `0` stops at the first stall.
+    pub max_recoveries: u32,
+    /// Append a structured checkpoint every N turns. `0` disables checkpoints.
+    pub checkpoint_every: u32,
+    /// If a provider call makes no progress for this many milliseconds, the
+    /// watchdog cancels it and the loop recovers. `0` disables the watchdog.
+    pub stall_timeout_ms: u64,
+    /// Stop the run after this many total tokens (input + output). `0` is off.
+    pub max_total_tokens: u64,
+    /// Stop the run after this many wall-clock milliseconds. `0` is off.
+    pub max_wall_ms: u64,
 }
 
 impl Default for LoopConfig {
     fn default() -> Self {
         Self {
             model: String::new(),
-            max_turns: 16,
+            max_turns: 64,
             system: None,
             retry: RetryPolicy::default(),
             retry_sleep: false,
+            max_output_tokens: None,
+            context_budget_tokens: 0,
+            compaction: CompactionConfig::default(),
+            pin_goal: true,
+            tool_output_cap_bytes: 0,
+            max_recoveries: 0,
+            checkpoint_every: 0,
+            stall_timeout_ms: 0,
+            max_total_tokens: 0,
+            max_wall_ms: 0,
+        }
+    }
+}
+
+impl LoopConfig {
+    /// Full-scale SWE factory preset: a long turn ceiling, a wide transcript
+    /// budget, generous recent context, capped-but-large tool results, and
+    /// recovery/checkpointing enabled. This is tuned for a slow local model
+    /// without making it dumb: it keeps the objective, the recent work, and the
+    /// plan in view, and the harness absorbs stalls instead of shrinking them.
+    pub fn swe_factory(model: impl Into<String>) -> Self {
+        Self {
+            model: model.into(),
+            max_turns: 128,
+            max_output_tokens: Some(4_096),
+            // Expand, do not minimise: compact only when a 2 tok/s model's
+            // transcript gets genuinely large, and keep a deep recent tail.
+            context_budget_tokens: 48_000,
+            compaction: CompactionConfig { keep_recent_messages: 24, min_removed: 8 },
+            pin_goal: true,
+            tool_output_cap_bytes: 64 * 1024,
+            max_recoveries: 3,
+            checkpoint_every: 10,
+            // 2 tok/s at ~4 KiB output can take ~35 minutes; allow a wide
+            // margin before the watchdog assumes a stall.
+            stall_timeout_ms: 900_000,
+            max_total_tokens: 0,
+            max_wall_ms: 0,
+            ..Self::default()
         }
     }
 }
@@ -370,7 +519,17 @@ impl AgentLoop {
         if let Some(system) = &self.config.system {
             messages.push(Message::system(system.clone()));
         }
-        for record in self.log.visible_records()? {
+        let records = self.log.visible_records()?;
+        // Read the active goal before consuming the records. Compaction keeps
+        // every `state` entry, so the goal survives every cut.
+        let pinned_goal = if self.config.pin_goal {
+            crate::autonomy::load_goal(&records)
+                .filter(|goal| goal.state == crate::autonomy::GoalState::Active)
+                .map(|goal| goal.objective)
+        } else {
+            None
+        };
+        for record in records {
             match record.entry {
                 Entry::Message { role, text, tool_calls, tool_call_id } => {
                     let role = match role {
@@ -398,8 +557,176 @@ impl AgentLoop {
                 _ => {}
             }
         }
+        // Pin the goal last: a short-context model attends to the most recent
+        // instruction, so the objective comes after the stale turns.
+        if let Some(goal) = pinned_goal {
+            messages.push(Message::system(format!(
+                "Pinned final goal (keep working toward it, never drift):\n{goal}"
+            )));
+        }
         messages.append(extra_system);
         Ok(messages)
+    }
+
+    /// Persist the final goal. `autonomy::save_goal` writes a retained `state`
+    /// entry, so compaction and resume keep it.
+    pub fn set_goal(&mut self, objective: &str) -> Result<()> {
+        let now = self.now();
+        crate::autonomy::start_goal(&mut self.log, "factory", objective, now)?;
+        Ok(())
+    }
+
+    /// Persist the task under the goal, retained through compaction.
+    pub fn set_task(&mut self, task: &str) -> Result<()> {
+        self.log.append(
+            self.now(),
+            Entry::State {
+                key: compaction::TASK_STATE_KEY.into(),
+                value: serde_json::json!(task),
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Compact before a request when the estimated transcript is over budget.
+    /// The summary is deterministic (no provider turn) and always carries the
+    /// goal and the current task. If a single entry is still too large after
+    /// the cut, [`Self::cap_tool_output`] bounds tool results at the source.
+    fn maybe_compact(&mut self) -> Result<()> {
+        if self.config.context_budget_tokens == 0 {
+            return Ok(());
+        }
+        let estimate = compaction::estimate_tokens(&self.preview_messages()?);
+        if estimate <= self.config.context_budget_tokens {
+            return Ok(());
+        }
+
+        let records = self.log.records()?;
+        let goal = crate::autonomy::load_goal(&records)
+            .filter(|goal| goal.state == crate::autonomy::GoalState::Active)
+            .map(|goal| goal.objective);
+        let task = compaction::latest_state(&records, compaction::TASK_STATE_KEY)
+            .and_then(|value| value.as_str().map(str::to_string));
+        let recent: Vec<String> = records
+            .iter()
+            .rev()
+            .filter_map(|record| record.entry.message_text())
+            .take(6)
+            .map(|text| compaction::cap_bytes(text, 200))
+            .collect();
+        let summary = compaction::render_summary(&compaction::SummaryInput {
+            goal: goal.as_deref(),
+            task: task.as_deref(),
+            recent: &recent,
+        });
+
+        let now = self.now();
+        let outcome = compaction::compact(
+            &mut self.log,
+            &summary,
+            self.config.compaction,
+            &mut [],
+            now,
+        )?;
+        if outcome.compacted {
+            self.log.append(
+                self.now(),
+                Entry::Info {
+                    text: format!(
+                        "auto-compacted at about {estimate} tokens: removed {} messages, kept {}",
+                        outcome.removed_entries, outcome.kept_messages
+                    ),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn cap_tool_output(&self, output: String) -> String {
+        compaction::cap_bytes(&output, self.config.tool_output_cap_bytes)
+    }
+
+    /// Log a stall and, when recoveries remain, append a deterministic recovery
+    /// directive that restates the goal and demands a changed approach.
+    /// Returns true when the loop should continue.
+    fn recover_from_stall(
+        &mut self,
+        reason: &crate::harness::StallReason,
+        recoveries: &mut u32,
+    ) -> Result<bool> {
+        let now = self.now();
+        self.log.append(
+            now,
+            Entry::Custom { name: "stall".into(), data: serde_json::to_value(reason)? },
+        )?;
+        if *recoveries >= self.config.max_recoveries {
+            self.log.append(now, Entry::Status { state: "no_progress".into() })?;
+            self.log.append(
+                now,
+                Entry::Info {
+                    text: format!(
+                        "stall not recovered after {} attempt(s): {}. Stopping instead of spinning to the turn limit.",
+                        recoveries,
+                        reason.describe()
+                    ),
+                },
+            )?;
+            return Ok(false);
+        }
+        *recoveries += 1;
+        let records = self.log.visible_records()?;
+        let goal = crate::autonomy::load_goal(&records)
+            .filter(|goal| goal.state == crate::autonomy::GoalState::Active)
+            .map(|goal| goal.objective);
+        let task = compaction::latest_state(&records, compaction::TASK_STATE_KEY)
+            .and_then(|value| value.as_str().map(str::to_string));
+        let prompt = crate::harness::recovery_prompt(reason, goal.as_deref(), task.as_deref());
+        self.log.append(
+            now,
+            Entry::Custom {
+                name: "recovery".into(),
+                data: serde_json::json!({"attempt": *recoveries, "reason": reason}),
+            },
+        )?;
+        self.log.append(
+            now,
+            Entry::Message {
+                role: Role::System,
+                text: prompt,
+                tool_calls: vec![],
+                tool_call_id: None,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Append a structured checkpoint so a crash or stall can be diagnosed from
+    /// the durable log alone.
+    fn checkpoint(&mut self, turn: u32, outcome: &RunOutcome, elapsed_ms: u64) -> Result<()> {
+        if self.config.checkpoint_every == 0
+            || (turn + 1) % self.config.checkpoint_every != 0
+        {
+            return Ok(());
+        }
+        let records = self.log.visible_records()?;
+        let goal = crate::autonomy::load_goal(&records)
+            .filter(|goal| goal.state == crate::autonomy::GoalState::Active)
+            .map(|goal| goal.objective);
+        self.log.append(
+            self.now(),
+            Entry::Custom {
+                name: "run.checkpoint".into(),
+                data: serde_json::json!({
+                    "turn": turn,
+                    "elapsed_ms": elapsed_ms,
+                    "turns_completed": outcome.turns.len(),
+                    "input_tokens": outcome.usage.input_tokens,
+                    "output_tokens": outcome.usage.output_tokens,
+                    "goal": goal,
+                }),
+            },
+        )?;
+        Ok(())
     }
 
     fn deliver_boundary(&mut self) -> Result<bool> {
@@ -441,19 +768,49 @@ impl AgentLoop {
             })?;
         }
 
+        let started = std::time::Instant::now();
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let provider_active = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let _watchdog = (self.config.stall_timeout_ms > 0).then(|| {
+            Watchdog::start(
+                self.config.stall_timeout_ms,
+                progress.clone(),
+                self.cancel.clone(),
+                timed_out.clone(),
+                provider_active.clone(),
+                started,
+            )
+        });
+
         let mut final_text = String::new();
-        // P0-6 convergence control: the digest of one turn's tool calls.
-        // Three consecutive turns with byte-identical calls mean the loop is
-        // oscillating — the run stops with a diagnosis instead of spinning
-        // to `max_turns` and exiting as if it had simply finished.
-        let mut last_calls_digest: Option<u64> = None;
-        let mut repeated_identical_turns: u32 = 0;
-        const NO_PROGRESS_AFTER: u32 = 3;
+        // Harness-level stall detection across consecutive turns. A stall is
+        // recovered with a fresh directive instead of shrinking the budget.
+        let mut detector = crate::harness::StallDetector::default();
+        let mut recoveries = 0u32;
         for turn in 0..self.config.max_turns {
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() && !timed_out.load(Ordering::SeqCst) {
                 outcome.cancelled = true;
                 break;
             }
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if self.config.max_wall_ms > 0 && elapsed_ms >= self.config.max_wall_ms {
+                self.log
+                    .append(self.now(), Entry::Status { state: "wall_budget".into() })?;
+                outcome.stopped_early = true;
+                break;
+            }
+            if self.config.max_total_tokens > 0
+                && outcome.usage.total_tokens() >= self.config.max_total_tokens
+            {
+                self.log
+                    .append(self.now(), Entry::Status { state: "token_budget".into() })?;
+                outcome.stopped_early = true;
+                break;
+            }
+            // Expand rather than minimise: compact only when the transcript
+            // genuinely exceeds the configured budget.
+            self.maybe_compact()?;
             // P0-8: the gate is checked before EVERY request, so a mode that
             // expires or is revoked stops the next turn.
             if let Some(gate) = &self.mode_gate {
@@ -484,29 +841,90 @@ impl AgentLoop {
                 messages,
             );
             request.tools = tools;
+            request.max_tokens = self.config.max_output_tokens;
 
-            let mut sink = LoopSink { cancel: self.cancel.clone(), text: String::new(), cancelled: false };
+            progress.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+            let mut sink = LoopSink {
+                cancel: self.cancel.clone(),
+                text: String::new(),
+                cancelled: false,
+                progress: progress.clone(),
+                started,
+            };
             let mut retries = 0u32;
             let mut failures = Vec::new();
-            let response = loop {
+            enum Attempt {
+                Ok(zero_model::ProviderResponse),
+                TimedOut,
+                Failed(ZeroError),
+            }
+            provider_active.store(true, Ordering::SeqCst);
+            let attempt = loop {
                 match self.provider.complete(&request, &mut sink) {
-                    Ok(response) => break response,
+                    Ok(response) => {
+                        break if timed_out.load(Ordering::SeqCst) {
+                            Attempt::TimedOut
+                        } else {
+                            Attempt::Ok(response)
+                        };
+                    }
                     Err(e) => {
+                        if timed_out.load(Ordering::SeqCst) {
+                            break Attempt::TimedOut;
+                        }
                         let class = self.provider.classify(&e);
                         failures.push(format!("{}: {}", e.code().as_str(), e.message()));
-                        if class == zero_model::RetryClass::Safe && retries + 1 < self.config.retry.max_attempts {
+                        if class == zero_model::RetryClass::Safe
+                            && retries + 1 < self.config.retry.max_attempts
+                        {
                             let delay = self.config.retry.delay_ms(retries);
                             retries += 1;
+                            self.log.append(self.now(), Entry::Info {
+                                text: format!(
+                                    "provider retry {}/{} after {}: {}",
+                                    retries,
+                                    self.config.retry.max_attempts,
+                                    e.code().as_str(),
+                                    e.message()
+                                ),
+                            })?;
                             if self.config.retry_sleep {
                                 std::thread::sleep(std::time::Duration::from_millis(delay));
                             }
+                            progress.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
                             continue;
                         }
-                        self.log.append(self.now(), Entry::Info {
-                            text: format!("provider failed after {} attempt(s): {}", retries + 1, failures.join("; ")),
-                        })?;
-                        return Err(e);
+                        break Attempt::Failed(e);
                     }
+                }
+            };
+            provider_active.store(false, Ordering::SeqCst);
+
+            let response = match attempt {
+                Attempt::Ok(response) => response,
+                Attempt::TimedOut => {
+                    let reason = crate::harness::StallReason::WatchdogTimeout {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    };
+                    timed_out.store(false, Ordering::SeqCst);
+                    self.cancel.reset();
+                    progress.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    if self.recover_from_stall(&reason, &mut recoveries)? {
+                        detector.reset();
+                        continue;
+                    }
+                    outcome.stopped_early = true;
+                    break;
+                }
+                Attempt::Failed(error) => {
+                    self.log.append(self.now(), Entry::Info {
+                        text: format!(
+                            "provider failed after {} attempt(s): {}",
+                            retries + 1,
+                            failures.join("; ")
+                        ),
+                    })?;
+                    return Err(error);
                 }
             };
 
@@ -529,47 +947,33 @@ impl AgentLoop {
                 })
                 .collect();
 
-            // P0-6: hash this turn's calls (name + arguments, order kept) and
-            // count consecutive identical turns. Repetition means the model
-            // is spinning, not progressing.
-            if !session_calls.is_empty() {
-                let mut digest = 0xcbf2_9ce4_8422_2325u64;
-                for call in &session_calls {
-                    for line in [&call.name, &serde_json::to_string(&call.arguments).unwrap_or_default()] {
-                        for byte in line.bytes() {
-                            digest ^= u64::from(byte);
-                            digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
-                        }
-                        // separate fields so ("ab","c") != ("a","bc")
-                        digest ^= 0xff;
-                        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
-                    }
+            // P0-6 plus harness recovery: repeated identical calls or text mean
+            // the model is spinning. Inject a recovery directive and continue
+            // while recoveries remain; otherwise stop with a diagnosis.
+            let digest = calls_digest(&session_calls);
+            if let Some(reason) = detector.observe(&response.text, digest) {
+                if self.recover_from_stall(&reason, &mut recoveries)? {
+                    detector.reset();
+                    progress.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    continue;
                 }
-                if last_calls_digest == Some(digest) {
-                    repeated_identical_turns += 1;
-                } else {
-                    repeated_identical_turns = 0;
-                    last_calls_digest = Some(digest);
-                }
-            } else {
-                // A turn with no tool calls is the normal exit below; it
-                // never counts as repetition.
-                repeated_identical_turns = 0;
-                last_calls_digest = None;
-            }
-            if repeated_identical_turns + 1 >= NO_PROGRESS_AFTER {
-                self.log.append(self.now(), Entry::Status {
-                    state: "no_progress".into(),
-                })?;
-                self.log.append(self.now(), Entry::Info {
-                    text: format!(
-                        "the loop repeated byte-identical tool calls for {} consecutive turns; \
-                         stopping instead of spinning to the turn limit",
-                        repeated_identical_turns + 1,
-                    ),
-                })?;
                 outcome.stopped_early = true;
                 break;
+            }
+
+            // Keep the model's reasoning in the durable log next to the answer.
+            // It is never replayed into the transcript, but it is invaluable
+            // when auditing a slow local model's decisions.
+            if !response.thinking.is_empty() {
+                self.log.append(self.now(), Entry::Custom {
+                    name: "thinking".into(),
+                    data: serde_json::json!({
+                        "turn": turn,
+                        "model": response.model,
+                        "text": response.thinking,
+                        "bytes": response.thinking.len(),
+                    }),
+                })?;
             }
 
             self.log.append(self.now(), Entry::Message {
@@ -588,14 +992,30 @@ impl AgentLoop {
                 tool_calls: response.tool_calls.len(),
                 retries,
                 policy_version: self.engine.policy.version,
+                thinking_bytes: response.thinking.len(),
             };
             self.log.append(self.now(), Entry::Custom {
                 name: "turn".into(),
                 data: serde_json::to_value(&record)?,
             })?;
             outcome.turns.push(record);
+            progress.store(started.elapsed().as_millis() as u64, Ordering::SeqCst);
+            self.checkpoint(turn, &outcome, started.elapsed().as_millis() as u64)?;
 
             if sink.cancelled || response.stop == StopReason::Cancelled {
+                if timed_out.load(Ordering::SeqCst) {
+                    let reason = crate::harness::StallReason::WatchdogTimeout {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    };
+                    timed_out.store(false, Ordering::SeqCst);
+                    self.cancel.reset();
+                    if self.recover_from_stall(&reason, &mut recoveries)? {
+                        detector.reset();
+                        continue;
+                    }
+                    outcome.stopped_early = true;
+                    break;
+                }
                 outcome.cancelled = true;
                 break;
             }
@@ -621,7 +1041,11 @@ impl AgentLoop {
                 let permit = match self.engine.authorize(&action, now) {
                     Ok(permit) => permit,
                     Err(e) => {
-                        let output = format!("blocked: {} ({})", e.message(), e.code().as_str());
+                        let output = self.cap_tool_output(format!(
+                            "blocked: {} ({})",
+                            e.message(),
+                            e.code().as_str()
+                        ));
                         self.log.append(now, Entry::Info {
                             text: format!("tool call `{}` ({}) was not dispatched: {}", call.id, call.name, e.message()),
                         })?;
@@ -658,6 +1082,7 @@ impl AgentLoop {
                     }
                     Err(e) => (false, e.to_string(), false),
                 };
+                let output = self.cap_tool_output(output);
                 if uncertain {
                     outcome.uncertain.push(call.id.clone());
                     self.log.append(now, Entry::Info {
@@ -679,9 +1104,31 @@ impl AgentLoop {
             }
         }
 
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         if outcome.turns.len() >= self.config.max_turns as usize {
             self.log.append(self.now(), Entry::Status { state: "max_turns".into() })?;
         }
+        self.log.append(
+            self.now(),
+            Entry::Custom {
+                name: "run.summary".into(),
+                data: serde_json::json!({
+                    "turns": outcome.turns.len(),
+                    "input_tokens": outcome.usage.input_tokens,
+                    "output_tokens": outcome.usage.output_tokens,
+                    "cache_read_tokens": outcome.usage.cache_read_tokens,
+                    "cache_write_tokens": outcome.usage.cache_write_tokens,
+                    "cost_micros": outcome.usage.cost_micros,
+                    "elapsed_ms": elapsed_ms,
+                    "cancelled": outcome.cancelled,
+                    "stopped_early": outcome.stopped_early,
+                    "recoveries": recoveries,
+                    "uncertain": outcome.uncertain.len(),
+                    "thinking_bytes": outcome.turns.iter().map(|t| t.thinking_bytes).sum::<usize>(),
+                    "final_text_bytes": final_text.len(),
+                }),
+            },
+        )?;
         outcome.final_text = final_text;
         Ok(outcome)
     }
@@ -837,6 +1284,50 @@ mod tests {
         assert_eq!(outcome.final_text, "done");
     }
 
+    #[test]
+    fn model_thinking_is_written_to_the_session_log_and_turn_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let reasoning = "I should inspect the file before editing it.";
+        let turns = vec![
+            ScriptTurn::text("done")
+                .with_thinking(reasoning)
+                .with_usage(Usage::default()),
+        ];
+        let mut agent = setup(dir.path(), turns);
+        let outcome = agent.run("think first").unwrap();
+        assert_eq!(outcome.final_text, "done");
+        assert_eq!(outcome.turns.len(), 1);
+        assert_eq!(outcome.turns[0].thinking_bytes, reasoning.len());
+
+        let records = agent.log.records().unwrap();
+        let thinking = records
+            .iter()
+            .find_map(|record| match &record.entry {
+                Entry::Custom { name, data } if name == "thinking" => Some(data.clone()),
+                _ => None,
+            })
+            .expect("a thinking entry is logged");
+        assert_eq!(thinking["turn"], 0);
+        assert_eq!(thinking["text"], reasoning);
+        assert_eq!(thinking["bytes"], reasoning.len());
+
+        let summary = records
+            .iter()
+            .find_map(|record| match &record.entry {
+                Entry::Custom { name, data } if name == "run.summary" => Some(data.clone()),
+                _ => None,
+            })
+            .expect("a run summary is logged");
+        assert_eq!(summary["thinking_bytes"], reasoning.len());
+        assert!(
+            records.iter().all(|record| match &record.entry {
+                Entry::Message { text, .. } => text != reasoning,
+                _ => true,
+            }),
+            "reasoning is not replayed as assistant text"
+        );
+    }
+
     // ------------------------------------------------------------------
     // P0-6: the convergence guard stops a spinning loop with a diagnosis.
     // ------------------------------------------------------------------
@@ -847,12 +1338,12 @@ mod tests {
         // The same byte-identical call, over and over: a model spinning in a
         // loop. The guard must stop it before `max_turns` and say why.
         let spinning: Vec<ScriptTurn> = (0..10)
-            .map(|index| {
-                ScriptTurn::tool_call(call("c1", "same")).with_usage(Usage::default())
-            })
+            .map(|_| ScriptTurn::tool_call(call("c1", "same")).with_usage(Usage::default()))
             .collect();
         let mut agent = setup(dir.path(), spinning);
         agent.config.max_turns = 10;
+        // Default recovery is off; with it off the P0-6 guard must stop.
+        agent.config.max_recoveries = 0;
         let outcome = agent.run("spin").unwrap();
 
         assert!(
@@ -872,7 +1363,7 @@ mod tests {
         assert!(
             records.iter().any(|record| matches!(
                 &record.entry,
-                Entry::Info { text } if text.contains("repeated byte-identical")
+                Entry::Info { text } if text.contains("the same tool calls repeated")
             )),
             "the log carries the diagnosis"
         );
@@ -959,6 +1450,264 @@ mod tests {
             self.0.set(self.0.get() + 1);
             Ok("ran".into())
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Full-scale harness: expand the budget, pin the goal, cap only one tool
+    // result, and recover from stalls instead of making the model dumber.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn swe_factory_preset_expands_the_budget_and_enables_recovery() {
+        let preset = LoopConfig::swe_factory("local-1");
+        assert_eq!(preset.model, "local-1");
+        assert!(preset.max_turns >= 64, "a full SWE task needs many turns");
+        assert!(preset.context_budget_tokens >= 32_000, "do not shrink the context");
+        assert!(preset.compaction.keep_recent_messages >= 24, "keep a deep recent tail");
+        assert!(preset.max_output_tokens.unwrap_or(0) >= 2_048);
+        assert!(preset.pin_goal);
+        assert!(preset.tool_output_cap_bytes >= 32 * 1024);
+        assert!(preset.max_recoveries > 0);
+        assert!(preset.checkpoint_every > 0);
+        assert!(preset.stall_timeout_ms > 0);
+    }
+
+    #[test]
+    fn the_goal_is_pinned_as_the_last_system_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = setup(dir.path(), vec![ScriptTurn::text("ok")]);
+        agent.set_goal("ship the delta factory").unwrap();
+        agent.set_task("wire the ollama provider").unwrap();
+
+        let messages = agent.preview_messages().unwrap();
+        let last = messages.last().unwrap();
+        assert_eq!(last.role, ModelRole::System);
+        assert!(last.content.contains("ship the delta factory"), "{}", last.content);
+        assert!(last.content.contains("never drift"), "{}", last.content);
+    }
+
+    #[test]
+    fn oversized_transcripts_compact_before_the_request_and_keep_the_goal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = setup(dir.path(), vec![ScriptTurn::text("continued")]);
+        agent.config.context_budget_tokens = 120;
+        agent.config.compaction = CompactionConfig { keep_recent_messages: 4, min_removed: 2 };
+        agent.set_goal("finish the factory").unwrap();
+        for i in 0..40 {
+            let role = if i % 2 == 0 { Role::User } else { Role::Assistant };
+            agent
+                .log
+                .append(i, Entry::Message {
+                    role,
+                    text: format!("old message {i} with enough text to exceed the budget"),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                })
+                .unwrap();
+        }
+
+        let outcome = agent.run("keep going").unwrap();
+        assert_eq!(outcome.final_text, "continued");
+
+        let records = agent.log.records().unwrap();
+        assert!(
+            records.iter().any(|r| matches!(r.entry, Entry::Compaction { .. })),
+            "the loop compacted an over-budget transcript"
+        );
+        assert!(
+            records.iter().any(|r| matches!(
+                &r.entry,
+                Entry::Info { text } if text.contains("auto-compacted")
+            )),
+            "the compaction is reported in the log"
+        );
+
+        // Compaction retained the goal, and the goal is still pinned last.
+        let messages = agent.preview_messages().unwrap();
+        assert_eq!(messages.last().unwrap().role, ModelRole::System);
+        assert!(messages.last().unwrap().content.contains("finish the factory"));
+        assert!(
+            messages.iter().any(|m| m.content.contains("Session compacted")),
+            "the summary is part of the next transcript"
+        );
+    }
+
+    #[test]
+    fn tool_output_is_capped_before_it_enters_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(2_000);
+        let turns = vec![
+            ScriptTurn::tool_call(call("c1", &big)).with_usage(Usage::default()),
+            ScriptTurn::text("done").with_usage(Usage::default()),
+        ];
+        let mut agent = setup(dir.path(), turns);
+        agent.config.tool_output_cap_bytes = 200;
+
+        let outcome = agent.run("use the big result").unwrap();
+        assert_eq!(outcome.final_text, "done");
+        assert!(
+            outcome.tool_results[0].output.len() < 400,
+            "the tool result is bounded: {} bytes",
+            outcome.tool_results[0].output.len()
+        );
+        assert!(outcome.tool_results[0].output.contains("truncated"));
+
+        let records = agent.log.records().unwrap();
+        let logged = records
+            .iter()
+            .find_map(|r| match &r.entry {
+                Entry::Message { role: Role::Tool, text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("a tool result was logged");
+        assert!(logged.contains("truncated"));
+        assert!(logged.len() < 400, "the log stores the bounded result: {} bytes", logged.len());
+    }
+
+    #[test]
+    fn a_stalled_loop_is_recovered_with_a_directive_and_keeps_going() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut turns: Vec<ScriptTurn> = (0..6)
+            .map(|_| ScriptTurn::tool_call(call("c1", "same")).with_usage(Usage::default()))
+            .collect();
+        turns.push(ScriptTurn::text("recovered").with_usage(Usage::default()));
+        let mut agent = setup(dir.path(), turns);
+        agent.config.max_turns = 16;
+        agent.config.max_recoveries = 2;
+        agent.config.stall_timeout_ms = 0;
+        agent.set_goal("finish the task").unwrap();
+
+        let outcome = agent.run("go").unwrap();
+        assert_eq!(outcome.final_text, "recovered");
+        assert!(!outcome.stopped_early, "the harness recovered the stall");
+
+        let records = agent.log.records().unwrap();
+        let count = |name: &str| {
+            records
+                .iter()
+                .filter(|r| matches!(&r.entry, Entry::Custom { name: n, .. } if n.as_str() == name))
+                .count()
+        };
+        assert_eq!(count("stall"), 2, "two stalls were detected");
+        assert_eq!(count("recovery"), 2, "two recovery directives were injected");
+        assert!(
+            records.iter().any(|r| matches!(
+                &r.entry,
+                Entry::Message { role: Role::System, text, .. }
+                    if text.contains("HARNESS RECOVERY") && text.contains("finish the task")
+            )),
+            "the directive restates the goal in the transcript"
+        );
+    }
+
+    #[test]
+    fn an_unrecoverable_stall_stops_with_a_no_progress_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns: Vec<ScriptTurn> = (0..12)
+            .map(|_| ScriptTurn::tool_call(call("c1", "same")).with_usage(Usage::default()))
+            .collect();
+        let mut agent = setup(dir.path(), turns);
+        agent.config.max_turns = 12;
+        agent.config.max_recoveries = 1;
+
+        let outcome = agent.run("spin").unwrap();
+        assert!(outcome.stopped_early);
+
+        let records = agent.log.records().unwrap();
+        let count = |name: &str| {
+            records
+                .iter()
+                .filter(|r| matches!(&r.entry, Entry::Custom { name: n, .. } if n.as_str() == name))
+                .count()
+        };
+        assert_eq!(count("recovery"), 1, "only the configured recovery ran");
+        assert!(
+            records.iter().any(|r| matches!(
+                &r.entry,
+                Entry::Status { state } if state == "no_progress"
+            )),
+            "exhaustion records the no_progress status"
+        );
+    }
+
+    #[test]
+    fn checkpoints_and_the_run_summary_are_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = vec![
+            ScriptTurn::tool_call(call("c1", "one")).with_usage(Usage {
+                input_tokens: 5,
+                output_tokens: 2,
+                ..Usage::default()
+            }),
+            ScriptTurn::text("done").with_usage(Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                ..Usage::default()
+            }),
+        ];
+        let mut agent = setup(dir.path(), turns);
+        agent.config.checkpoint_every = 1;
+
+        let outcome = agent.run("log it").unwrap();
+        assert_eq!(outcome.final_text, "done");
+
+        let records = agent.log.records().unwrap();
+        let checkpoints = records
+            .iter()
+            .filter(|r| matches!(&r.entry, Entry::Custom { name, .. } if name == "run.checkpoint"))
+            .count();
+        assert_eq!(checkpoints, 2, "one checkpoint per completed turn");
+
+        let summary = records
+            .iter()
+            .find_map(|r| match &r.entry {
+                Entry::Custom { name, data } if name == "run.summary" => Some(data.clone()),
+                _ => None,
+            })
+            .expect("the run summary is logged");
+        assert_eq!(summary["turns"], 2);
+        assert_eq!(summary["input_tokens"], 12);
+        assert_eq!(summary["output_tokens"], 5);
+        assert!(summary["elapsed_ms"].is_number());
+        assert_eq!(summary["recoveries"], 0);
+    }
+
+    #[test]
+    fn the_watchdog_cancels_a_provider_call_that_makes_no_progress() {
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cancel = CancelToken::new();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(true));
+        let _watchdog = Watchdog::start(
+            40,
+            progress,
+            cancel.clone(),
+            timed_out.clone(),
+            active,
+            std::time::Instant::now(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(timed_out.load(Ordering::SeqCst), "the watchdog fired");
+        assert!(cancel.is_cancelled(), "the provider call was cancelled");
+    }
+
+    #[test]
+    fn the_watchdog_ignores_tool_time_when_no_provider_call_is_active() {
+        let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cancel = CancelToken::new();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(false));
+        let _watchdog = Watchdog::start(
+            40,
+            progress,
+            cancel.clone(),
+            timed_out.clone(),
+            active,
+            std::time::Instant::now(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!timed_out.load(Ordering::SeqCst), "an idle watchdog does not fire");
+        assert!(!cancel.is_cancelled());
     }
 
     #[test]

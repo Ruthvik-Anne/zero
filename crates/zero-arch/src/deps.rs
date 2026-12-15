@@ -224,10 +224,18 @@ mod tests {
 
     #[test]
     fn declared_but_unlisted_edge_is_rejected() {
-        // zero-agent may not depend on zero-web in the table.
-        let g = graph(&[("zero-agent", "zero-web")]);
+        // zero-agent may not depend on zero-secrets in the table. (It may
+        // depend on zero-web: the core tool set needs it.)
+        let g = graph(&[("zero-agent", "zero-secrets")]);
         let v = check_graph(&g);
         assert!(v.iter().any(|x| matches!(x, Violation::UndeclaredDependency { .. })));
+    }
+
+    #[test]
+    fn a_listed_edge_is_allowed() {
+        let g = graph(&[("zero-agent", "zero-web")]);
+        let v = check_graph(&g);
+        assert!(v.is_empty(), "zero-agent -> zero-web is declared: {v:?}");
     }
 }
 

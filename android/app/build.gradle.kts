@@ -63,7 +63,7 @@ android {
             }
         versionName =
             releaseVersionName(
-                providers.environmentVariable("ZERO_VERSION_NAME").orNull ?: "0.1.0",
+                providers.environmentVariable("ZERO_VERSION_NAME").orNull ?: "1.0.0",
             )
     }
 

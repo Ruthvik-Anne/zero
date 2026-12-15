@@ -1,6 +1,12 @@
 /target
 **/*.rs.bk
 .DS_Store
+
+# Local release payloads from scripts/package-release.sh: rebuild, don't commit.
+/dist/
+
+# A stray Node install from the former TypeScript workspace; never committed.
+/node_modules/
 /bench/out
 /protocol/out
 /old/

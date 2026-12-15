@@ -5,12 +5,14 @@
 //! is rewritten (compaction/import); a cursor is `{generation, sequence}`.
 
 use crate::jsonl::{repair_raw, scan_raw, JsonlWriter};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use zero_types::error::{ErrorCode, Result, ZeroError};
+use zero_types::id::Timestamp;
 
 pub const ENTRY_SCHEMA_VERSION: u32 = 1;
 
@@ -185,12 +187,40 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Record {
     pub seq: u64,
     pub ts: i64,
     #[serde(flatten)]
     pub entry: Entry,
+}
+
+impl Serialize for Record {
+    /// Every record carries both epoch milliseconds (`ts`) and a human-readable
+    /// UTC timestamp (`ts_iso`) so sessions can be aligned with activation
+    /// recordings and other logs at a glance.
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("seq", &self.seq)?;
+        map.serialize_entry("ts", &self.ts)?;
+        map.serialize_entry("ts_iso", &Timestamp::from_millis(self.ts).as_iso8601())?;
+        match serde_json::to_value(&self.entry).map_err(serde::ser::Error::custom)? {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    map.serialize_entry(&key, &value)?;
+                }
+            }
+            other => {
+                return Err(serde::ser::Error::custom(format!(
+                    "session entry is not an object: {other}"
+                )));
+            }
+        }
+        map.end()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -564,13 +594,16 @@ mod tests {
         for (record, entry) in records.iter().zip(all_kinds()) {
             assert_eq!(record.entry, entry, "kind {}", entry.kind());
         }
-        // The tag is stable on the wire.
+        // The tag is stable on the wire and every record carries a readable
+        // timestamp beside the epoch milliseconds.
         let first: serde_json::Value = serde_json::from_str(
             std::fs::read_to_string(&path).unwrap().lines().next().unwrap(),
         )
         .unwrap();
         assert_eq!(first["kind"], "message");
         assert_eq!(first["role"], "user");
+        assert_eq!(first["ts"], 1_700_000_000_000i64);
+        assert_eq!(first["ts_iso"], "2023-11-14T22:13:20.000Z");
         // Every kind has a distinct name.
         let kinds: std::collections::BTreeSet<&str> = all_kinds().iter().map(|e| e.kind()).collect();
         assert_eq!(kinds.len(), 13);

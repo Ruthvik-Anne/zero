@@ -27,8 +27,9 @@ fn version_runs_before_any_installer_step() {
     let out = zero().arg("--version").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("zero 0.1.0"), "{stdout}");
-    assert!(stdout.contains("protocol 1"), "{stdout}");
+    // Derive the expected version so a workspace bump never leaves this stale.
+    let expected = format!("zero {} (protocol 1)", env!("CARGO_PKG_VERSION"));
+    assert!(stdout.starts_with(&expected), "expected {expected:?}, got {stdout:?}");
 }
 
 #[test]
@@ -36,9 +37,25 @@ fn help_lists_exactly_the_permitted_verbs() {
     let out = zero().arg("--help").output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for verb in ["resume", "login", "logout", "doctor", "install", "update", "uninstall", "service", "completion"] {
+    for verb in ["resume", "login", "logout", "doctor", "factory", "install", "update", "uninstall", "service", "completion"] {
         assert!(stdout.contains(verb), "help is missing {verb}");
     }
+}
+
+#[test]
+fn factory_requires_a_workspace_and_goal_and_prints_its_usage() {
+    let out = zero().arg("factory").output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--workspace"));
+    let out = zero().args(["factory", "--workspace", "/tmp"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--goal"));
+    let out = zero().args(["factory", "--help"]).output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--goal"), "{stdout}");
+    assert!(stdout.contains("delegate"), "{stdout}");
+    assert!(stdout.contains("run summary"), "{stdout}");
 }
 
 #[test]

@@ -43,13 +43,13 @@ One file describes one release. Every object refuses unknown fields.
 ```json
 {
   "schema_version": 1,
-  "version": "0.1.0",
+  "version": "1.0.0",
   "git_sha": "0123456789abcdef0123456789abcdef01234567",
   "created_ms": 1764000000000,
   "artifacts": [
     {
       "target": "x86_64-unknown-linux-gnu",
-      "name": "zero-0.1.0-x86_64-unknown-linux-gnu.tar.gz",
+      "name": "zero-1.0.0-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
       "bytes": 1041
     }
@@ -57,7 +57,7 @@ One file describes one release. Every object refuses unknown fields.
   "sbom": [
     {
       "name": "zero",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "licence": "see package metadata",
       "source": "workspace"
     }
@@ -303,7 +303,7 @@ Version inputs are overridable for CI (store/release-checklist.md Section 1):
 | Variable | Rule | Default |
 |---|---|---|
 | `ZERO_VERSION_CODE` | Positive integer (Play version code). Malformed values fail the build. | `1` |
-| `ZERO_VERSION_NAME` | Starts alphanumeric, only letters, digits, `.`, `+`, `-`, no `..`, at most 32 chars. Malformed values fail the build. | `0.1.0` |
+| `ZERO_VERSION_NAME` | Starts alphanumeric, only letters, digits, `.`, `+`, `-`, no `..`, at most 32 chars. Malformed values fail the build. | `1.0.0` |
 
 The release build type runs R8 (`isMinifyEnabled = true`) with
 `proguard-android-optimize.txt` plus `proguard-rules.pro`, sets
@@ -368,8 +368,13 @@ $aab = "app\build\outputs\bundle\release\app-release.aab"
    signing variables from secrets;
 6. fails the job unless `jarsigner -verify` reports `jar verified` and the
    R8 mapping exists;
-7. uploads the AAB, the mapping, the CLI archive, the manifest inputs, and
-   the SBOM, with `if-no-files-found: error`.
+7. uploads the AAB, the mapping, the CLI archive, its checksum, the manifest
+   inputs, the SBOM, and `install.sh`, with `if-no-files-found: error`;
+8. on a tag build, publishes a GitHub release named `Zero <version>` with
+   those CLI assets and the changelog as notes. The read-only build job stays
+   read-only; only this final job has `contents: write`, so the assets the
+   root `install.sh` downloads exist at
+   `https://github.com/<owner>/<repo>/releases/download/v<version>/`.
 
 **Key custody.** Only public inputs live in CI:
 

@@ -2054,7 +2054,8 @@ mod tests {
     fn human_output_names_the_version_and_the_dead_daemon() {
         let dir = dir();
         let text = run_core_with(&fixture(dir.path())).render_human();
-        assert!(text.contains("zero-doctor 0.1.0"), "{text}");
+        let expected = format!("zero-doctor {VERSION}");
+        assert!(text.contains(&expected), "expected {expected:?} in {text:?}");
         assert!(text.contains("daemon: not contacted"), "{text}");
         assert!(text.contains("checks: 13"), "{text}");
         assert!(text.contains("ok    versions"), "{text}");
